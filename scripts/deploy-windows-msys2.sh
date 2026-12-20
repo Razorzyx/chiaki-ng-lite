@@ -130,3 +130,14 @@ windeployqt6.exe --no-translations --qmldir="$qml_dir" "$output_dir/$(basename "
     shopt -s nocaseglob
     rm -f "$output_dir"/d3dcompiler*.dll
 )
+
+# Strip symbols from the shipped binaries to shrink the portable zip and
+# the Inno Setup installer, which both package this directory. Runs last,
+# after dependency scanning and windeployqt, so every copied DLL/plugin is
+# covered. Already-stripped MSYS2/Qt binaries are unaffected.
+if command -v strip >/dev/null; then
+    find "$output_dir" -type f \( -iname '*.exe' -o -iname '*.dll' \) -print0 |
+        while IFS= read -r -d '' binary; do
+            strip --strip-unneeded "$binary" || true
+        done
+fi

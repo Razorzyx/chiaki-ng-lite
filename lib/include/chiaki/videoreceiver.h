@@ -38,6 +38,10 @@ typedef struct chiaki_video_receiver_t
 	ChiakiMutex waiting_for_idr_mutex;
 	bool waiting_for_idr;
 	uint64_t idr_request_last_ms; // when the IDR being waited for was last requested
+	uint64_t old_packet_log_last_ms;
+	unsigned int old_packet_log_suppressed;
+	uint64_t fec_waiting_log_last_ms;
+	unsigned int fec_waiting_log_suppressed;
 	ChiakiMutex frames_lost_mutex;
 } ChiakiVideoReceiver;
 

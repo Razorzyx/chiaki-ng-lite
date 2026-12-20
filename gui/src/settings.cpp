@@ -401,7 +401,7 @@ uint32_t Settings::GetLogLevelMask()
 {
 	uint32_t mask = CHIAKI_LOG_ALL;
 	if(!GetLogVerbose())
-		mask &= ~CHIAKI_LOG_VERBOSE;
+		mask &= ~(CHIAKI_LOG_VERBOSE | CHIAKI_LOG_DEBUG);
 	return mask;
 }
 
@@ -455,31 +455,39 @@ static const QMap<ChiakiVideoResolutionPreset, QString> resolutions = {
 };
 
 static const ChiakiVideoResolutionPreset resolution_default_ps4 = CHIAKI_VIDEO_RESOLUTION_PRESET_720p;
-static const ChiakiVideoResolutionPreset resolution_default_ps5_local = CHIAKI_VIDEO_RESOLUTION_PRESET_1080p;
+static const ChiakiVideoResolutionPreset resolution_default_ps5_local = CHIAKI_VIDEO_RESOLUTION_PRESET_720p;
 static const ChiakiVideoResolutionPreset resolution_default_ps5_remote = CHIAKI_VIDEO_RESOLUTION_PRESET_720p;
 
 ChiakiVideoResolutionPreset Settings::GetResolutionLocalPS4() const
 {
 	auto s = settings.value("settings/resolution_local_ps4", resolutions[resolution_default_ps4]).toString();
-	return resolutions.key(s, resolution_default_ps4);
+	auto r = resolutions.key(s, resolution_default_ps4);
+	// Lite fork: only 720p/1080p stream resolutions are offered
+	return r < CHIAKI_VIDEO_RESOLUTION_PRESET_720p ? CHIAKI_VIDEO_RESOLUTION_PRESET_720p : r;
 }
 
 ChiakiVideoResolutionPreset Settings::GetResolutionRemotePS4() const
 {
 	auto s = settings.value("settings/resolution_remote_ps4", resolutions[resolution_default_ps4]).toString();
-	return resolutions.key(s, resolution_default_ps4);
+	auto r = resolutions.key(s, resolution_default_ps4);
+	// Lite fork: only 720p/1080p stream resolutions are offered
+	return r < CHIAKI_VIDEO_RESOLUTION_PRESET_720p ? CHIAKI_VIDEO_RESOLUTION_PRESET_720p : r;
 }
 
 ChiakiVideoResolutionPreset Settings::GetResolutionLocalPS5() const
 {
 	auto s = settings.value("settings/resolution_local_ps5", resolutions[resolution_default_ps5_local]).toString();
-	return resolutions.key(s, resolution_default_ps5_local);
+	auto r = resolutions.key(s, resolution_default_ps5_local);
+	// Lite fork: only 720p/1080p stream resolutions are offered
+	return r < CHIAKI_VIDEO_RESOLUTION_PRESET_720p ? CHIAKI_VIDEO_RESOLUTION_PRESET_720p : r;
 }
 
 ChiakiVideoResolutionPreset Settings::GetResolutionRemotePS5() const
 {
 	auto s = settings.value("settings/resolution_remote_ps5", resolutions[resolution_default_ps5_remote]).toString();
-	return resolutions.key(s, resolution_default_ps5_remote);
+	auto r = resolutions.key(s, resolution_default_ps5_remote);
+	// Lite fork: only 720p/1080p stream resolutions are offered
+	return r < CHIAKI_VIDEO_RESOLUTION_PRESET_720p ? CHIAKI_VIDEO_RESOLUTION_PRESET_720p : r;
 }
 
 void Settings::SetResolutionLocalPS4(ChiakiVideoResolutionPreset resolution)
@@ -507,7 +515,7 @@ static const QMap<ChiakiVideoFPSPreset, int> fps_values = {
 	{ CHIAKI_VIDEO_FPS_PRESET_60, 60 }
 };
 
-static const ChiakiVideoFPSPreset fps_default = CHIAKI_VIDEO_FPS_PRESET_60;
+static const ChiakiVideoFPSPreset fps_default = CHIAKI_VIDEO_FPS_PRESET_30;
 
 ChiakiVideoFPSPreset Settings::GetFPSLocalPS4() const
 {
@@ -599,7 +607,7 @@ static const QMap<ChiakiCodec, QString> codecs = {
 	{ CHIAKI_CODEC_H265_HDR, "h265_hdr" }
 };
 
-static const ChiakiCodec codec_default_ps5 = CHIAKI_CODEC_H265;
+static const ChiakiCodec codec_default_ps5 = CHIAKI_CODEC_H264;
 static const ChiakiCodec codec_default_ps4 = CHIAKI_CODEC_H264;
 
 static ChiakiCodec clampCodecForBackend(RenderBackend backend, ChiakiCodec codec)
@@ -647,7 +655,7 @@ void Settings::SetCodecRemotePS5(ChiakiCodec codec)
 
 unsigned int Settings::GetAudioBufferSizeDefault() const
 {
-	return 9600;
+	return 3840;
 }
 
 unsigned int Settings::GetAudioBufferSizeRaw() const
@@ -686,7 +694,7 @@ static const QMap<PlaceboPreset, QString> placebo_preset_values = {
 	{ PlaceboPreset::Custom, "custom" }
 };
 
-static const PlaceboPreset placebo_preset_default = PlaceboPreset::HighQuality;
+static const PlaceboPreset placebo_preset_default = PlaceboPreset::Fast;
 
 PlaceboPreset Settings::GetPlaceboPreset() const
 {
@@ -1232,7 +1240,7 @@ static const QMap<PlaceboUpscaler, QString> placebo_upscaler_values = {
 	{ PlaceboUpscaler::FSRCNNX16, "fsrcnnx_x2_16_0_4_1" },
 };
 
-static const PlaceboUpscaler placebo_upscaler_default = PlaceboUpscaler::EwaLanczosSharp;
+static const PlaceboUpscaler placebo_upscaler_default = PlaceboUpscaler::Bilinear;
 
 PlaceboUpscaler Settings::GetPlaceboUpscaler() const
 {

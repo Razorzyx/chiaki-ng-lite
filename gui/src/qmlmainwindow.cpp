@@ -55,12 +55,17 @@ extern "C" {
 #include <QtGlobal>
 #include <chrono>
 #include <condition_variable>
+#include <thread>
 #include <cstring>
 #include <mutex>
 #include <type_traits>
 #include <limits>
 #include <utility>
 #include <atomic>
+#if defined(Q_OS_WIN)
+#include <windows.h>
+#include <timeapi.h>
+#endif
 #if defined(Q_OS_MACOS)
 #include <objc/message.h>
 #include <objc/runtime.h>
@@ -167,6 +172,9 @@ public:
         valueFont.setPixelSize(18);
         valueFont.setBold(true);
 
+        fpsRow = makeRow(tr("fps"), QColor(QStringLiteral("#a5d6a7")), titleFont, valueFont, fpsValue);
+        streamRow = makeRow(tr("stream"), QColor(QStringLiteral("#90caf9")), titleFont, valueFont, streamValue);
+        pingRow = makeRow(tr("ping (connect)"), QColor(QStringLiteral("#ffe082")), titleFont, valueFont, pingValue);
         bitrateRow = makeRow(tr("Mbps"), QColor(QStringLiteral("#00a7ff")), titleFont, valueFont, bitrateValue);
         queueRow = makeRow(tr("queue depth avg"), QColor(QStringLiteral("#90caf9")), titleFont, valueFont, queueDepthValue);
         pendingRow = makeRow(tr("pending frame age"), QColor(QStringLiteral("#90caf9")), titleFont, valueFont, pendingAgeValue);
@@ -179,6 +187,7 @@ public:
         connect(owner, &QmlMainWindow::queueDepthAverageChanged, this, &StatsOverlayWidget::refresh);
         connect(owner, &QmlMainWindow::pendingFrameAgeChanged, this, &StatsOverlayWidget::refresh);
         connect(owner, &QmlMainWindow::droppedFramesChanged, this, &StatsOverlayWidget::refresh);
+        connect(owner, &QmlMainWindow::displayedFpsChanged, this, &StatsOverlayWidget::refresh);
         if (backend) {
             connect(backend, &QmlBackend::sessionChanged, this, [this](StreamSession *s) {
                 setSession(s);
@@ -194,9 +203,9 @@ public:
         if (visible) {
             updateTransientParent();
             syncGeometry();
-            refresh();
             if (!isVisible())
                 show();
+            refresh();
             updateTransientParent();
             if (owner)
                 owner->requestActivate();
@@ -241,8 +250,29 @@ public:
 
     void refresh()
     {
+        if (!isVisible())
+            return;
         StreamSession *session = current_session;
         const bool hasSession = session != nullptr;
+
+        fpsRow->setVisible(true);
+        fpsValue->setText(QString::number(owner ? owner->displayedFps() : 0));
+
+        streamRow->setVisible(hasSession);
+        if (hasSession)
+            streamValue->setText(QStringLiteral("%1x%2 @%3 %4")
+                .arg(session->GetStreamWidth())
+                .arg(session->GetStreamHeight())
+                .arg(session->GetStreamMaxFps())
+                .arg(session->GetStreamCodecName()));
+        else
+            streamValue->clear();
+
+        pingRow->setVisible(hasSession);
+        if (hasSession)
+            pingValue->setText(tr("%1 ms").arg(session->GetRttMs(), 0, 'f', 1));
+        else
+            pingValue->clear();
 
         bitrateRow->setVisible(hasSession);
         if (hasSession)
@@ -278,12 +308,18 @@ private:
     QPointer<QmlMainWindow> owner;
     QPointer<QmlBackend> backend;
     QPointer<StreamSession> current_session;
+    QWidget *fpsRow = nullptr;
+    QWidget *streamRow = nullptr;
+    QWidget *pingRow = nullptr;
     QWidget *bitrateRow = nullptr;
     QWidget *queueRow = nullptr;
     QWidget *pendingRow = nullptr;
     QWidget *packetLossRow = nullptr;
     QWidget *droppedFramesRow = nullptr;
     QWidget *lostFramesRow = nullptr;
+    QLabel *fpsValue = nullptr;
+    QLabel *streamValue = nullptr;
+    QLabel *pingValue = nullptr;
     QLabel *bitrateValue = nullptr;
     QLabel *queueDepthValue = nullptr;
     QLabel *pendingAgeValue = nullptr;
@@ -330,6 +366,9 @@ public:
 protected:
     void run() override
     {
+#if defined(Q_OS_WIN)
+        timeBeginPeriod(1);
+#endif
         std::unique_lock<std::mutex> lock(mutex);
         while (!stopping) {
             if (!armed) {
@@ -348,14 +387,35 @@ protected:
                 continue;
             }
 
-            const qint64 wait_us = target_wakeup_us_now - now_us;
-            condition.wait_for(lock, std::chrono::microseconds(wait_us),
-                [this, observed_generation, target_wakeup_us_now]() {
-                    return stopping || !armed || generation != observed_generation || wakeup_target_us != target_wakeup_us_now;
-                });
+            // Coarse sleep until ~1.5 ms before the target, then a short spin
+            // for a precise wake (timer granularity alone is too coarse).
+            const qint64 coarse_wait_us = target_wakeup_us_now - 1500 - now_us;
+            if (coarse_wait_us > 0) {
+                condition.wait_for(lock, std::chrono::microseconds(coarse_wait_us),
+                    [this, observed_generation, target_wakeup_us_now]() {
+                        return stopping || !armed || generation != observed_generation || wakeup_target_us != target_wakeup_us_now;
+                    });
+                if (stopping)
+                    break;
+                if (!armed || generation != observed_generation || wakeup_target_us != target_wakeup_us_now)
+                    continue;
+            }
+            lock.unlock();
+            bool spin_aborted = false;
+            while (static_cast<qint64>(chiaki_time_now_monotonic_us()) < target_wakeup_us_now) {
+                {
+                    std::lock_guard<std::mutex> spin_lock(mutex);
+                    if (stopping || !armed || generation != observed_generation || wakeup_target_us != target_wakeup_us_now) {
+                        spin_aborted = true;
+                        break;
+                    }
+                }
+                std::this_thread::yield();
+            }
+            lock.lock();
             if (stopping)
                 break;
-            if (!armed || generation != observed_generation || wakeup_target_us != target_wakeup_us_now)
+            if (spin_aborted)
                 continue;
 
             armed = false;
@@ -363,6 +423,9 @@ protected:
             notifyWake(static_cast<qint64>(chiaki_time_now_monotonic_us()));
             lock.lock();
         }
+#if defined(Q_OS_WIN)
+        timeEndPeriod(1);
+#endif
     }
 
 private:
@@ -428,6 +491,9 @@ public:
 protected:
     void run() override
     {
+#if defined(Q_OS_WIN)
+        timeBeginPeriod(1);
+#endif
         std::unique_lock<std::mutex> lock(mutex);
         while (!stopping) {
             if (!armed) {
@@ -446,14 +512,35 @@ protected:
                 continue;
             }
 
-            const qint64 wait_us = target_wakeup_us_now - now_us;
-            condition.wait_for(lock, std::chrono::microseconds(wait_us),
-                [this, observed_generation, target_wakeup_us_now]() {
-                    return stopping || !armed || generation != observed_generation || wakeup_target_us != target_wakeup_us_now;
-                });
+            // Coarse sleep until ~1.5 ms before the target, then a short spin
+            // for a precise wake (timer granularity alone is too coarse).
+            const qint64 coarse_wait_us = target_wakeup_us_now - 1500 - now_us;
+            if (coarse_wait_us > 0) {
+                condition.wait_for(lock, std::chrono::microseconds(coarse_wait_us),
+                    [this, observed_generation, target_wakeup_us_now]() {
+                        return stopping || !armed || generation != observed_generation || wakeup_target_us != target_wakeup_us_now;
+                    });
+                if (stopping)
+                    break;
+                if (!armed || generation != observed_generation || wakeup_target_us != target_wakeup_us_now)
+                    continue;
+            }
+            lock.unlock();
+            bool spin_aborted = false;
+            while (static_cast<qint64>(chiaki_time_now_monotonic_us()) < target_wakeup_us_now) {
+                {
+                    std::lock_guard<std::mutex> spin_lock(mutex);
+                    if (stopping || !armed || generation != observed_generation || wakeup_target_us != target_wakeup_us_now) {
+                        spin_aborted = true;
+                        break;
+                    }
+                }
+                std::this_thread::yield();
+            }
+            lock.lock();
             if (stopping)
                 break;
-            if (!armed || generation != observed_generation || wakeup_target_us != target_wakeup_us_now)
+            if (spin_aborted)
                 continue;
 
             armed = false;
@@ -461,6 +548,9 @@ protected:
             notifyWake(static_cast<qint64>(chiaki_time_now_monotonic_us()));
             lock.lock();
         }
+#if defined(Q_OS_WIN)
+        timeEndPeriod(1);
+#endif
     }
 
 private:
@@ -2733,6 +2823,11 @@ int QmlMainWindow::droppedFrames() const
     return dropped_frames;
 }
 
+int QmlMainWindow::displayedFps() const
+{
+    return displayed_fps;
+}
+
 void QmlMainWindow::increaseDroppedFrames()
 {
     dropped_frames_current.fetchAndAddRelaxed(1);
@@ -2956,11 +3051,63 @@ static const struct pl_filter_config *frame_mixer_config(Settings *settings)
 
 }
 
+void QmlMainWindow::ensureUpscalerHooks()
+{
+    const PlaceboUpscaler upscaler = settings->GetPlaceboUpscaler();
+    const bool need_fsr = video_preset == VideoPreset::HighQualitySpatial
+        || video_preset == VideoPreset::HighQualityAdvancedSpatial
+        || (video_preset == VideoPreset::Custom
+            && (upscaler == PlaceboUpscaler::FSR || upscaler == PlaceboUpscaler::FSRCNNX8 || upscaler == PlaceboUpscaler::FSRCNNX16));
+    const bool need_8 = video_preset == VideoPreset::HighQualitySpatial
+        || (video_preset == VideoPreset::Custom && upscaler == PlaceboUpscaler::FSRCNNX8);
+    const bool need_16 = video_preset == VideoPreset::HighQualityAdvancedSpatial
+        || (video_preset == VideoPreset::Custom && upscaler == PlaceboUpscaler::FSRCNNX16);
+    if (need_fsr && !fsr_hook_tried) {
+        fsr_hook_tried = true;
+        fsr_hook = load_mpv_hook(placeboGpu(), QStringLiteral(":/shaders/FSR.glsl"));
+    }
+    if (need_8 && !fsrcnnx_hook_8_tried) {
+        fsrcnnx_hook_8_tried = true;
+        fsrcnnx_hook_8 = load_mpv_hook(placeboGpu(), QStringLiteral(":/shaders/FSRCNNX_x2_8-0-4-1.glsl"));
+    }
+    if (need_16 && !fsrcnnx_hook_16_tried) {
+        fsrcnnx_hook_16_tried = true;
+        fsrcnnx_hook_16 = load_mpv_hook(placeboGpu(), QStringLiteral(":/shaders/FSRCNNX_x2_16-0-4-1.glsl"));
+    }
+}
+
+void QmlMainWindow::refreshEffectiveBypass()
+{
+    const bool forced = settings && settings->GetSmooth30() && stream_configured_frame_interval_ms > 25.0;
+    smooth30_queue_forced.storeRelease(forced ? 1 : 0);
+    const bool effective = effectiveBypassFrameQueue();
+    schedule_frame_mixer_active.storeRelaxed(configuredFrameMixerEnabledForScheduling() ? 1 : 0);
+    if (effective == last_effective_bypass)
+        return;
+    last_effective_bypass = effective;
+    // Drop state the other path would never consume, then reset the queue
+    // timeline on the render thread via the usual placebo-reset machinery.
+    {
+        QMutexLocker locker(&direct_frame_mutex);
+        if (direct_pending_frame) {
+            av_frame_free(&direct_pending_frame);
+            dropped_frames_current.fetchAndAddRelaxed(1);
+        }
+    }
+    direct_frame_reset.storeRelease(1);
+    queuePlaceboReset(false);
+    scheduleUpdate(true, UpdateRequestReason::VSync);
+}
+
 const struct pl_filter_config *QmlMainWindow::effectiveFrameMixerConfig(const struct pl_render_params *render_params) const
 {
-    if (bypass_frame_queue)
+    if (effectiveBypassFrameQueue())
         return nullptr;
     Q_UNUSED(render_params);
+
+    // Lite fork: "30 fluidos" - frame mixing only for 30 fps streams when opted in
+    if (smooth30_queue_forced.loadAcquire() != 0)
+        return pl_find_filter_config("cubic", PL_FILTER_FRAME_MIXING);
 
     switch (video_preset) {
     case VideoPreset::Fast:
@@ -2985,7 +3132,9 @@ bool QmlMainWindow::effectiveFrameMixerEnabled(const struct pl_render_params *re
 
 bool QmlMainWindow::configuredFrameMixerEnabledForScheduling() const
 {
-    if (bypass_frame_queue)
+    if (smooth30_queue_forced.loadAcquire() != 0)
+        return true;
+    if (effectiveBypassFrameQueue())
         return false;
     switch (video_preset) {
     case VideoPreset::Fast:
@@ -3020,7 +3169,9 @@ void QmlMainWindow::presentFrame(ChiakiFfmpegFrame frame, int32_t frames_lost, q
     if (!frame.frame)
         return;
 
-    if (bypass_frame_queue) {
+    presented_frames_current.fetchAndAddRelaxed(1);
+
+    if (effectiveBypassFrameQueue()) {
         {
             QMutexLocker locker(&direct_frame_mutex);
             if (direct_pending_frame) {
@@ -3441,11 +3592,40 @@ void QmlMainWindow::setStreamMaxFPS(unsigned int max_fps)
     const double interval_ms = max_fps > 0 ? 1000.0 / max_fps : 16.6667;
     stream_configured_frame_interval_ms = interval_ms;
     source_frame_interval_ms = interval_ms;
+    refreshEffectiveBypass();
 }
 
 void QmlMainWindow::resetPlaceboQueue()
 {
-    if (bypass_frame_queue) {
+    if (effectiveBypassFrameQueue()) {
+        // Direct mode: make sure no queue/pending state survives a flip
+        // from the queue path, and restart the timeline from scratch.
+        {
+            QMutexLocker locker(&placebo_state_mutex);
+            if (placebo_queue) {
+                pl_queue_reset(placebo_queue);
+                placebo_queue_resets++;
+            }
+            queue_pts_origin = -1.0;
+            setQueuePtsOriginCached(queue_pts_origin);
+            playback_started = false;
+            ts_start = 0;
+            preserve_playback_timeline = false;
+            queue_rollback_pending = false;
+            newest_queued_frame_pts = -1.0;
+        }
+        {
+            QMutexLocker locker(&pending_frame_mutex);
+            av_frame_free(&pending_frame);
+            for (auto &entry : pending_frame_overflow)
+                av_frame_free(&entry.frame);
+            pending_frame_overflow.clear();
+        }
+        pending_frame_present.storeRelease(0);
+        queue_stored_frame_pending.storeRelease(0);
+        reset_seed_capture_active.storeRelease(0);
+        reset_seed_capture_generation.storeRelease(0);
+        resetQueueDepthTracking();
         placebo_reset_preserve_timeline.storeRelease(0);
         return;
     }
@@ -3528,9 +3708,7 @@ void QmlMainWindow::queuePlaceboReset(bool preserve_timeline)
     reset_seed_capture_generation.storeRelease(generation);
     reset_seed_capture_active.storeRelease(1);
     placebo_reset_pending.storeRelease(1);
-    QMetaObject::invokeMethod(this, [this]() {
-        scheduleUpdate(false, UpdateRequestReason::PlaceboReset);
-    }, Qt::QueuedConnection);
+    scheduleUpdate(false, UpdateRequestReason::PlaceboReset); // self-queues off the GUI thread
 }
 
 double QmlMainWindow::queueDepthAverage() const
@@ -3621,7 +3799,10 @@ void QmlMainWindow::updateQueueDepthAverage(int depth)
         next,
         std::memory_order_release,
         std::memory_order_acquire));
-    emit queueDepthAverageChanged();
+    const qint64 now_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
+    const qint64 last_us = last_stats_emit_us.loadAcquire();
+    if (now_us - last_us >= 250000 && last_stats_emit_us.testAndSetRelaxed(last_us, now_us))
+        emit queueDepthAverageChanged();
 }
 
 void QmlMainWindow::updatePendingFrameAge(double age)
@@ -3631,7 +3812,10 @@ void QmlMainWindow::updatePendingFrameAge(double age)
         QMutexLocker locker(&pending_frame_age_mutex);
         pending_frame_age = clamped;
     }
-    emit pendingFrameAgeChanged();
+    const qint64 now_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
+    const qint64 last_us = last_stats_emit_us.loadAcquire();
+    if (now_us - last_us >= 250000 && last_stats_emit_us.testAndSetRelaxed(last_us, now_us))
+        emit pendingFrameAgeChanged();
 }
 
 bool QmlMainWindow::storePendingFrame(ChiakiFfmpegFrame &frame, bool take_ownership, bool synthetic_warmup)
@@ -4644,7 +4828,7 @@ bool QmlMainWindow::pendingFrameOverflowEnabled() const
 
 bool QmlMainWindow::hasBufferedWork()
 {
-    if (bypass_frame_queue) {
+    if (effectiveBypassFrameQueue()) {
         QMutexLocker locker(&direct_frame_mutex);
         return direct_pending_frame != nullptr;
     }
@@ -4835,6 +5019,7 @@ void QmlMainWindow::doneOpenGLContextCurrent()
 void QmlMainWindow::init(Settings *settings, bool exit_app_on_stream_exit)
 {
     bypass_frame_queue = settings->GetDirectFrameMapping();
+    last_effective_bypass = bypass_frame_queue;
     render_backend = settings->GetRenderBackend();
     setSurfaceType(render_backend == RenderBackend::Vulkan ? QWindow::VulkanSurface : QWindow::OpenGLSurface);
     qparams = {};
@@ -5141,10 +5326,10 @@ renderer_backend_ready:
     connect(quick_window, &QQuickWindow::focusObjectChanged, this, &QmlMainWindow::focusObjectChanged);
 
     buffered_pace_thread = new BufferedPlaybackPacerThread(this);
-    buffered_pace_thread->start();
+    buffered_pace_thread->start(QThread::HighPriority);
 
     present_pace_thread = new DeferredPresentPacerThread(this);
-    present_pace_thread->start();
+    present_pace_thread->start(QThread::HighPriority);
 
     vulkan_deferred_swap_enabled = settings->GetVulkanDeferredSwap();
     deferred_swap_thread = new DeferredSwapThread(this);
@@ -5285,7 +5470,7 @@ renderer_backend_ready:
     } else {
         render_thread = new QThread;
         render_thread->setObjectName("render");
-        render_thread->start();
+        render_thread->start(QThread::HighPriority);
         owns_render_thread = true;
 
         quick_render->prepareThread(render_thread);
@@ -5320,14 +5505,18 @@ renderer_backend_ready:
             dropped_frames = dropped_frames_next;
             emit droppedFramesChanged();
         }
+        int fps_next = presented_frames_current.fetchAndStoreRelaxed(0);
+        if (displayed_fps != fps_next) {
+            displayed_fps = fps_next;
+            emit displayedFpsChanged();
+        }
     });
 
     this->renderparams_opts = pl_options_alloc(this->placebo_log);
     pl_options_reset(this->renderparams_opts, &pl_render_high_quality_params);
     this->renderparams_changed = true;
-    this->fsr_hook = load_mpv_hook(placeboGpu(), QStringLiteral(":/shaders/FSR.glsl"));
-    this->fsrcnnx_hook_8 = load_mpv_hook(placeboGpu(), QStringLiteral(":/shaders/FSRCNNX_x2_8-0-4-1.glsl"));
-    this->fsrcnnx_hook_16 = load_mpv_hook(placeboGpu(), QStringLiteral(":/shaders/FSRCNNX_x2_16-0-4-1.glsl"));
+    // FSR/FSRCNNX hooks are loaded lazily by ensureUpscalerHooks() on the
+    // render thread, only when the active preset/upscaler can select them.
 
 
     switch (settings->GetPlaceboPreset()) {
@@ -5472,14 +5661,15 @@ void QmlMainWindow::scheduleUpdate(bool force, UpdateRequestReason reason)
     }
     last_update_request_reason.storeRelaxed(static_cast<int>(reason));
     last_schedule_update_us.storeRelease(static_cast<qint64>(chiaki_time_now_monotonic_us()));
-    QMetaObject::invokeMethod(this, [this]() {
-        update_pending.storeRelaxed(0);
-        last_update_us = chiaki_time_now_monotonic_us();
-        const qint64 schedule_us = last_schedule_update_us.loadAcquire();
-        if (schedule_us > 0 && last_update_us >= schedule_us)
-            logScheduleToUpdateStats(last_update_us, last_update_us - schedule_us);
-        update();
-    }, Qt::QueuedConnection);
+    // Already on the GUI thread here (off-thread callers re-queued above);
+    // update() only dispatches the render, so run inline instead of
+    // spending another event-loop turn.
+    update_pending.storeRelaxed(0);
+    last_update_us = chiaki_time_now_monotonic_us();
+    const qint64 schedule_us = last_schedule_update_us.loadAcquire();
+    if (schedule_us > 0 && last_update_us >= schedule_us)
+        logScheduleToUpdateStats(last_update_us, last_update_us - schedule_us);
+    update();
 }
 
 void QmlMainWindow::scheduleBufferedUpdate()
@@ -5635,11 +5825,16 @@ bool QmlMainWindow::throttleFramePresentation(double interval_s)
                                target_wakeup_us > now_us);
 
     uint64_t wait_us = target_wakeup_us > now_us ? (target_wakeup_us - now_us) : 0;
-    while (wait_us > 0 && ui_priority_update_pending.loadAcquire() == 0) {
-        const uint64_t sleep_us = qMin<uint64_t>(wait_us, 1000);
+    while (wait_us > 1500 && ui_priority_update_pending.loadAcquire() == 0) {
+        const uint64_t sleep_us = qMin<uint64_t>(wait_us - 1500, 1000);
         QThread::usleep(static_cast<unsigned long>(sleep_us));
         const uint64_t after_sleep_us = chiaki_time_now_monotonic_us();
         wait_us = target_wakeup_us > after_sleep_us ? (target_wakeup_us - after_sleep_us) : 0;
+    }
+    while (wait_us > 0 && ui_priority_update_pending.loadAcquire() == 0) {
+        std::this_thread::yield();
+        const uint64_t after_spin_us = chiaki_time_now_monotonic_us();
+        wait_us = target_wakeup_us > after_spin_us ? (target_wakeup_us - after_spin_us) : 0;
     }
     if (ui_priority_update_pending.fetchAndStoreRelaxed(0) != 0 ||
         present_pacing_reset_pending.fetchAndStoreRelaxed(0) != 0) {
@@ -5870,6 +6065,7 @@ void QmlMainWindow::drainDeferredSwaps()
 void QmlMainWindow::updatePlacebo()
 {
     renderparams_changed = true;
+    refreshEffectiveBypass();
     schedule_frame_mixer_active.storeRelaxed(configuredFrameMixerEnabledForScheduling() ? 1 : 0);
 }
 
@@ -6010,9 +6206,7 @@ void QmlMainWindow::createSwapchain()
                     tr("Vulkan surface creation failed repeatedly while the window was visible. OpenGL is being used for this launch only."));
             } else {
                 swapchain_recreate_pending.storeRelease(1);
-                QMetaObject::invokeMethod(this, [this]() {
-                    scheduleUpdate(true, UpdateRequestReason::VSync);
-                }, Qt::QueuedConnection);
+                scheduleUpdate(true, UpdateRequestReason::VSync); // self-queues off the GUI thread
             }
         }
         return;
@@ -6322,9 +6516,7 @@ void QmlMainWindow::beginFrame()
             handleVulkanDeviceLost(QStringLiteral("vkWaitSemaphores returned VK_ERROR_DEVICE_LOST"));
         } else {
             swapchain_recreate_pending.storeRelease(1);
-            QMetaObject::invokeMethod(this, [this]() {
-                scheduleUpdate(true, UpdateRequestReason::VSync);
-            }, Qt::QueuedConnection);
+            scheduleUpdate(true, UpdateRequestReason::VSync); // self-queues off the GUI thread
         }
         return;
     }
@@ -6461,6 +6653,9 @@ void QmlMainWindow::render()
         return;
     }
     const qint64 render_entry_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
+    // Capture once: a Smooth30 flip on the GUI thread must not change the
+    // path mid-render (frame_mix_release must match the branch taken).
+    const bool bypass = effectiveBypassFrameQueue();
     last_render_entry_us.storeRelease(render_entry_us);
     render_pending_during_cycle.storeRelaxed(0);
     const qint64 schedule_us = last_schedule_update_us.loadAcquire();
@@ -6651,11 +6846,9 @@ void QmlMainWindow::render()
     auto schedulePostSwapchainRecreateRefresh = [this, swapchain_recreated]() {
     if (!swapchain_recreated)
             return;
-        QMetaObject::invokeMethod(this, [this]() {
-            armQuickNeedSync("swapchain_recreate_refresh");
-            quick_need_render.storeRelaxed(1);
-            scheduleUpdate(true, UpdateRequestReason::VSync);
-        }, Qt::QueuedConnection);
+        armQuickNeedSync("swapchain_recreate_refresh");
+        quick_need_render.storeRelaxed(1);
+        scheduleUpdate(true, UpdateRequestReason::VSync);
     };
 
     if (placebo_reset_pending.fetchAndStoreRelaxed(0) != 0)
@@ -6733,6 +6926,16 @@ void QmlMainWindow::render()
     }
 
     struct pl_render_params params = *render_params;
+    if (video_preset == VideoPreset::Fast) {
+        // Texture-less ordered dither: cheapest method that still avoids banding.
+        // lut_size is ignored for PL_DITHER_ORDERED_FIXED (fixed matrix).
+        static const struct pl_dither_params fast_dither_params = {
+            .method = PL_DITHER_ORDERED_FIXED,
+            .lut_size = 4,
+            .temporal = false,
+        };
+        params.dither_params = &fast_dither_params;
+    }
     params.frame_mixer = effectiveFrameMixerConfig(&params);
     const bool content_timed = params.frame_mixer == nullptr;
     const bool mixer_active = params.frame_mixer != nullptr;
@@ -6782,7 +6985,7 @@ void QmlMainWindow::render()
     const struct pl_frame *direct_frames[] = { &direct_render_frame };
     // pl_frame_mix timestamps are float before libplacebo API 387 and double from it
     const std::remove_cv_t<std::remove_pointer_t<decltype(pl_frame_mix::timestamps)>> direct_timestamps[] = { 0 };
-    if (bypass_frame_queue) {
+    if (bypass) {
         AVFrame *incoming = nullptr;
         bool reset_direct_frame = false;
         {
@@ -6872,7 +7075,7 @@ void QmlMainWindow::render()
             QMutexLocker locker(&window->placebo_state_mutex);
             window->frame_mix_in_use = false;
         }
-    } frame_mix_release{bypass_frame_queue ? nullptr : this};
+    } frame_mix_release{bypass ? nullptr : this};
     switch (queue_status) {
     case PL_QUEUE_ERR:
         finalize_render();
@@ -6887,7 +7090,7 @@ void QmlMainWindow::render()
             pending_frame_release_queued.storeRelease(0);
         else
             queuePendingFrameRelease();
-        if (!bypass_frame_queue) {
+        if (!bypass) {
             // Applying the pending frame can reset the queue, which frees the frames in frame_mix
             TimedMutexLocker locker(placebo_state_mutex, "render_queue_refresh");
             if (placebo_queue_resets != frame_mix_resets) {
@@ -7017,9 +7220,7 @@ void QmlMainWindow::render()
                     tr("Vulkan swapchain failed repeatedly while the window was visible. OpenGL is being used for this launch only."));
             } else {
                 swapchain_recreate_pending.storeRelease(1);
-                QMetaObject::invokeMethod(this, [this]() {
-                    scheduleUpdate(true, UpdateRequestReason::VSync);
-                }, Qt::QueuedConnection);
+                scheduleUpdate(true, UpdateRequestReason::VSync); // self-queues off the GUI thread
             }
             finalize_render();
             return;
@@ -7535,6 +7736,7 @@ void QmlMainWindow::render()
         const float dst_height = fabsf(pl_rect_h(target_frame.crop));
         if (src_width > 0.0f && src_height > 0.0f) {
             const float upscale_factor = qMin(dst_width / src_width, dst_height / src_height);
+            ensureUpscalerHooks();
             fsrcnnx_hook = select_spatial_hook(video_preset, configured_upscaler, upscale_factor,
                                                fsr_hook, fsrcnnx_hook_8, fsrcnnx_hook_16);
         }
@@ -7614,7 +7816,7 @@ void QmlMainWindow::render()
         logLatencyStats("render_prep", render_call_begin_us - render_entry_us_local);
     if (render_call_begin_us >= render_setup_begin_us)
         logRenderSetupStats(render_call_begin_us, render_call_begin_us - render_setup_begin_us);
-    if (!(bypass_frame_queue
+    if (!(bypass
         ? pl_render_image(placebo_renderer, &direct_render_frame, &target_frame, &params)
         : pl_render_image_mix(placebo_renderer, &frame_mix, &target_frame, &params)))
     {

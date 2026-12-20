@@ -272,6 +272,10 @@ class Settings : public QObject
 
 		bool GetShowStreamStats() const            { return settings.value("settings/show_stream_stats", false).toBool(); }
 		void SetShowStreamStats(bool enabled)      { settings.setValue("settings/show_stream_stats", enabled); }
+		QString GetStatsOverlayShortcut() const    { return settings.value("settings/stats_overlay_shortcut", "F9").toString(); }
+		bool GetSmooth30() const                   { return settings.value("settings/smooth30", false).toBool(); }
+		void SetSmooth30(bool enabled)             { settings.setValue("settings/smooth30", enabled); }
+		void SetStatsOverlayShortcut(const QString &shortcut) { settings.setValue("settings/stats_overlay_shortcut", shortcut); }
 
 		bool GetStreamerMode() const		{ return settings.value("settings/streamer_mode", false).toBool(); }
 		void SetStreamerMode(bool enabled)	{ settings.setValue("settings/streamer_mode", enabled); }

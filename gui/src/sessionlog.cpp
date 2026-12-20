@@ -2,6 +2,7 @@
 
 #include <sessionlog.h>
 #include <chiaki/log.h>
+#include <chiaki/time.h>
 
 #include <QStandardPaths>
 #include <QDir>
@@ -60,10 +61,20 @@ void SessionLog::PrepareShutdown()
 	QMutexLocker lock(&file_mutex);
 	if(file)
 	{
-		file->flush();
+		FlushFileLocked();
 		delete file;
 		file = nullptr;
 	}
+}
+
+void SessionLog::FlushFileLocked()
+{
+	if(file && !file_buffer.isEmpty())
+		file->write(file_buffer);
+	file_buffer.clear();
+	if(file)
+		file->flush();
+	last_flush_ms = static_cast<qint64>(chiaki_time_now_monotonic_ms());
 }
 
 void SessionLog::Log(ChiakiLogLevel level, const char *msg)
@@ -90,8 +101,11 @@ void SessionLog::Log(ChiakiLogLevel level, const char *msg)
 				QString(chiaki_log_level_char(level)),
 				sanitized_msg);
 
-		file->write(str.toLocal8Bit());
-		file->flush();
+		file_buffer += str.toLocal8Bit();
+		const qint64 now_ms = static_cast<qint64>(chiaki_time_now_monotonic_ms());
+		if(file_buffer.size() >= 8192 || now_ms - last_flush_ms >= 250
+			|| level == CHIAKI_LOG_ERROR || level == CHIAKI_LOG_WARNING)
+			FlushFileLocked();
 	}
 }
 

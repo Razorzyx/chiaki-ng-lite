@@ -1168,10 +1168,10 @@ DialogView {
                     C.ComboBox {
                         id: resolutionLocalPS4
                         Layout.preferredWidth: 400
-                        model: [qsTr("360p"), qsTr("540p"), qsTr("720p (Default)"), qsTr("1080p (PS5 and PS4 Pro)")]
-                        currentIndex: Chiaki.settings.resolutionLocalPS4 - 1
+                        model: [qsTr("720p (Default)"), qsTr("1080p (PS5 and PS4 Pro)")]
+                        currentIndex: Chiaki.settings.resolutionLocalPS4 - 3
                         onActivated: (index) => {
-                            Chiaki.settings.resolutionLocalPS4 = index + 1
+                            Chiaki.settings.resolutionLocalPS4 = index + 3
                             Chiaki.settings.bitrateLocalPS4 = 0
                         }
                         visible: selectedConsole == SettingsDialog.Console.PS4
@@ -1189,10 +1189,10 @@ DialogView {
                     C.ComboBox {
                         id: resolutionRemotePS4
                         Layout.preferredWidth: 400
-                        model: [qsTr("360p"), qsTr("540p"), qsTr("720p (Default)"), qsTr("1080p (PS5 and PS4 Pro)")]
-                        currentIndex: Chiaki.settings.resolutionRemotePS4 - 1
+                        model: [qsTr("720p (Default)"), qsTr("1080p (PS5 and PS4 Pro)")]
+                        currentIndex: Chiaki.settings.resolutionRemotePS4 - 3
                         onActivated: (index) => {
-                            Chiaki.settings.resolutionRemotePS4 = index + 1
+                            Chiaki.settings.resolutionRemotePS4 = index + 3
                             Chiaki.settings.bitrateRemotePS4 = 0
                         }
                         visible: selectedConsole == SettingsDialog.Console.PS4
@@ -1210,10 +1210,10 @@ DialogView {
                     C.ComboBox {
                         id: resolutionLocalPS5
                         Layout.preferredWidth: 400
-                        model: [qsTr("360p"), qsTr("540p"), qsTr("720p"), qsTr("1080p (Default)")]
-                        currentIndex: Chiaki.settings.resolutionLocalPS5 - 1
+                        model: [qsTr("720p (Default)"), qsTr("1080p")]
+                        currentIndex: Chiaki.settings.resolutionLocalPS5 - 3
                         onActivated: (index) => {
-                            Chiaki.settings.resolutionLocalPS5 = index + 1
+                            Chiaki.settings.resolutionLocalPS5 = index + 3
                             Chiaki.settings.bitrateLocalPS5 = 0
                         }
                         visible: selectedConsole == SettingsDialog.Console.PS5
@@ -1231,10 +1231,10 @@ DialogView {
                     C.ComboBox {
                         id: resolutionRemotePS5
                         Layout.preferredWidth: 400
-                        model: [qsTr("360p"), qsTr("540p"), qsTr("720p (Default)"), qsTr("1080p")]
-                        currentIndex: Chiaki.settings.resolutionRemotePS5 - 1
+                        model: [qsTr("720p (Default)"), qsTr("1080p")]
+                        currentIndex: Chiaki.settings.resolutionRemotePS5 - 3
                         onActivated: (index) => {
-                            Chiaki.settings.resolutionRemotePS5 = index + 1
+                            Chiaki.settings.resolutionRemotePS5 = index + 3
                             Chiaki.settings.bitrateRemotePS5 = 0
                         }
                         visible: selectedConsole == SettingsDialog.Console.PS5
@@ -1257,9 +1257,12 @@ DialogView {
                     C.ComboBox {
                         id: fpsLocalPS4
                         Layout.preferredWidth: 400
-                        model: [qsTr("30 fps"), qsTr("60 fps (Default)")]
-                        currentIndex: (Chiaki.settings.fpsLocalPS4 / 30) - 1
-                        onActivated: (index) => Chiaki.settings.fpsLocalPS4 = (index + 1) * 30
+                        model: [qsTr("30 fps (Default)"), qsTr("60 fps"), qsTr("30 fps fluidos")]
+                        currentIndex: Chiaki.settings.fpsLocalPS4 === 60 ? 1 : (Chiaki.settings.smooth30 ? 2 : 0)
+                        onActivated: (index) => {
+                            Chiaki.settings.fpsLocalPS4 = index === 1 ? 60 : 30
+                            Chiaki.settings.smooth30 = index === 2
+                        }
                         visible: selectedConsole == SettingsDialog.Console.PS4
                         KeyNavigation.up: resolutionLocalPS4
                         KeyNavigation.right: fpsRemotePS4
@@ -1275,9 +1278,12 @@ DialogView {
                     C.ComboBox {
                         id: fpsRemotePS4
                         Layout.preferredWidth: 400
-                        model: [qsTr("30 fps"), qsTr("60 fps (Default)")]
-                        currentIndex: (Chiaki.settings.fpsRemotePS4 / 30) - 1
-                        onActivated: (index) => Chiaki.settings.fpsRemotePS4 = (index + 1) * 30
+                        model: [qsTr("30 fps (Default)"), qsTr("60 fps"), qsTr("30 fps fluidos")]
+                        currentIndex: Chiaki.settings.fpsRemotePS4 === 60 ? 1 : (Chiaki.settings.smooth30 ? 2 : 0)
+                        onActivated: (index) => {
+                            Chiaki.settings.fpsRemotePS4 = index === 1 ? 60 : 30
+                            Chiaki.settings.smooth30 = index === 2
+                        }
                         visible: selectedConsole == SettingsDialog.Console.PS4
                         KeyNavigation.up: resolutionRemotePS4
                         KeyNavigation.left: fpsLocalPS4
@@ -1293,9 +1299,12 @@ DialogView {
                     C.ComboBox {
                         id: fpsLocalPS5
                         Layout.preferredWidth: 400
-                        model: [qsTr("30 fps"), qsTr("60 fps (Default)")]
-                        currentIndex: (Chiaki.settings.fpsLocalPS5 / 30) - 1
-                        onActivated: (index) => Chiaki.settings.fpsLocalPS5 = (index + 1) * 30
+                        model: [qsTr("30 fps (Default)"), qsTr("60 fps"), qsTr("30 fps fluidos")]
+                        currentIndex: Chiaki.settings.fpsLocalPS5 === 60 ? 1 : (Chiaki.settings.smooth30 ? 2 : 0)
+                        onActivated: (index) => {
+                            Chiaki.settings.fpsLocalPS5 = index === 1 ? 60 : 30
+                            Chiaki.settings.smooth30 = index === 2
+                        }
                         visible: selectedConsole == SettingsDialog.Console.PS5
                         KeyNavigation.up: resolutionLocalPS5
                         KeyNavigation.right: fpsRemotePS5
@@ -1311,9 +1320,12 @@ DialogView {
                     C.ComboBox {
                         id: fpsRemotePS5
                         Layout.preferredWidth: 400
-                        model: [qsTr("30 fps"), qsTr("60 fps (Default)")]
-                        currentIndex: (Chiaki.settings.fpsRemotePS5 / 30) - 1
-                        onActivated: (index) => Chiaki.settings.fpsRemotePS5 = (index + 1) * 30
+                        model: [qsTr("30 fps (Default)"), qsTr("60 fps"), qsTr("30 fps fluidos")]
+                        currentIndex: Chiaki.settings.fpsRemotePS5 === 60 ? 1 : (Chiaki.settings.smooth30 ? 2 : 0)
+                        onActivated: (index) => {
+                            Chiaki.settings.fpsRemotePS5 = index === 1 ? 60 : 30
+                            Chiaki.settings.smooth30 = index === 2
+                        }
                         visible: selectedConsole == SettingsDialog.Console.PS5
                         KeyNavigation.up: resolutionRemotePS5
                         KeyNavigation.left: fpsLocalPS5
@@ -1339,8 +1351,8 @@ DialogView {
                             switch (Chiaki.settings.resolutionLocalPS4) {
                             case 1: rate = 2; break; // 360p
                             case 2: rate = 6; break; // 540p
-                            case 3: rate = 10; break; // 720p
-                            case 4: rate = 15; break; // 1080p
+                            case 3: rate = 15; break; // 720p
+                            case 4: rate = 15; break; // 1080p (20 at 60fps)
                             }
                             return rate;
                         }
@@ -1371,8 +1383,8 @@ DialogView {
                             switch (Chiaki.settings.resolutionRemotePS4) {
                             case 1: rate = 2; break; // 360p
                             case 2: rate = 6; break; // 540p
-                            case 3: rate = 10; break; // 720p
-                            case 4: rate = 15; break; // 1080p
+                            case 3: rate = 15; break; // 720p
+                            case 4: rate = 15; break; // 1080p (20 at 60fps)
                             }
                             return rate;
                         }
@@ -1405,8 +1417,8 @@ DialogView {
                             switch (Chiaki.settings.resolutionLocalPS5) {
                             case 1: rate = 2; break; // 360p
                             case 2: rate = 6; break; // 540p
-                            case 3: rate = 10; break; // 720p
-                            case 4: rate = 15; break; // 1080p
+                            case 3: rate = 15; break; // 720p
+                            case 4: rate = 15; break; // 1080p (20 at 60fps)
                             }
                             return rate;
                         }
@@ -1438,8 +1450,8 @@ DialogView {
                             switch (Chiaki.settings.resolutionRemotePS5) {
                             case 1: rate = 2; break; // 360p
                             case 2: rate = 6; break; // 540p
-                            case 3: rate = 10; break; // 720p
-                            case 4: rate = 15; break; // 1080p
+                            case 3: rate = 15; break; // 720p
+                            case 4: rate = 15; break; // 1080p (20 at 60fps)
                             }
                             return rate;
                         }
@@ -1462,6 +1474,34 @@ DialogView {
                             }
                             text: (parent.value) + qsTr(" Mbps") + qsTr(" (%1 Mbps)").arg(parent.bitrate.toFixed(0))
                         }
+                    }
+
+                    Label {
+                        Layout.alignment: Qt.AlignRight
+                        text: qsTr("Bitrate Presets (PS5):")
+                        visible: selectedConsole == SettingsDialog.Console.PS5
+                    }
+
+                    RowLayout {
+                        visible: selectedConsole == SettingsDialog.Console.PS5
+                        spacing: 6
+
+                        Repeater {
+                            model: [0, 8, 10, 12, 15, 20]
+                            C.Button {
+                                text: modelData === 0 ? qsTr("Auto") : modelData + " Mbps"
+                                onClicked: {
+                                    Chiaki.settings.bitrateLocalPS5 = modelData * 1000
+                                    Chiaki.settings.bitrateRemotePS5 = modelData * 1000
+                                }
+                            }
+                        }
+                    }
+
+                    Label {
+                        Layout.alignment: Qt.AlignRight
+                        text: qsTr("")
+                        visible: selectedConsole == SettingsDialog.Console.PS5
                     }
 
                     Label {
@@ -1613,7 +1653,7 @@ DialogView {
                             from: 1
                             to: 10
                             stepSize: 1
-                            value: Chiaki.settings.audioBufferSize / 1920 ? (Chiaki.settings.audioBufferSize / 1920) : 5
+                            value: Chiaki.settings.audioBufferSize / 1920 ? (Chiaki.settings.audioBufferSize / 1920) : 2
                             onMoved: Chiaki.settings.audioBufferSize = value * 1920;
                             KeyNavigation.up: audioInDevice
 
@@ -1631,7 +1671,7 @@ DialogView {
 
                         Label {
                             Layout.alignment: Qt.AlignRight
-                            text: qsTr("(50 ms)")
+                            text: qsTr("(20 ms)")
                         }
 
                         Label {
@@ -1837,9 +1877,26 @@ DialogView {
                         }
 
                         C.CheckBox {
-                            lastInFocusChain: true
                             checked: Chiaki.settings.showStreamStats
                             onToggled: Chiaki.settings.showStreamStats = !Chiaki.settings.showStreamStats
+                        }
+
+                        Label {
+                            Layout.alignment: Qt.AlignRight
+                            text: qsTr("Stats Overlay Shortcut:")
+                        }
+
+                        C.TextField {
+                            lastInFocusChain: true
+                            Layout.preferredWidth: 200
+                            text: Chiaki.settings.statsOverlayShortcut
+                            placeholderText: qsTr("e.g. F9 or Ctrl+Shift+S")
+                            onEditingFinished: Chiaki.settings.statsOverlayShortcut = text
+                        }
+
+                        Label {
+                            Layout.alignment: Qt.AlignRight
+                            text: qsTr("(F9)")
                         }
 
                         Label {

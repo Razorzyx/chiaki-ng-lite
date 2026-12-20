@@ -44,6 +44,11 @@ typedef struct chiaki_gkcrypt_t {
 	uint8_t key_gmac_base[CHIAKI_GKCRYPT_BLOCK_SIZE];
 	uint8_t key_gmac_current[CHIAKI_GKCRYPT_BLOCK_SIZE];
 	uint64_t key_gmac_index_current;
+	ChiakiMutex crypt_mutex;
+#ifndef CHIAKI_LIB_ENABLE_MBEDTLS
+	void *evp_ctx_key_stream; // cached EVP_CIPHER_CTX (AES-128-ECB key stream)
+	void *evp_ctx_gmac; // cached EVP_CIPHER_CTX (AES-128-GCM)
+#endif
 	ChiakiLog *log;
 } ChiakiGKCrypt;
 

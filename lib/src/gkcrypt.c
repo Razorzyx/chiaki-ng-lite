@@ -38,6 +38,13 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_gkcrypt_init(ChiakiGKCrypt *gkcrypt, Chiaki
 	gkcrypt->key_buf_thread_stop = false;
 
 	ChiakiErrorCode err;
+#ifndef CHIAKI_LIB_ENABLE_MBEDTLS
+	gkcrypt->evp_ctx_key_stream = NULL;
+	gkcrypt->evp_ctx_gmac = NULL;
+#endif
+	err = chiaki_mutex_init(&gkcrypt->crypt_mutex, false);
+	if(err != CHIAKI_ERR_SUCCESS)
+		return err;
 	if(gkcrypt->key_buf_size)
 	{
 		gkcrypt->key_buf = chiaki_aligned_alloc(KEY_BUF_CHUNK_SIZE, gkcrypt->key_buf_size);
@@ -70,6 +77,16 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_gkcrypt_init(ChiakiGKCrypt *gkcrypt, Chiaki
 	gkcrypt->key_gmac_index_current = 0;
 	memcpy(gkcrypt->key_gmac_current, gkcrypt->key_gmac_base, sizeof(gkcrypt->key_gmac_current));
 
+#ifndef CHIAKI_LIB_ENABLE_MBEDTLS
+	gkcrypt->evp_ctx_key_stream = EVP_CIPHER_CTX_new();
+	gkcrypt->evp_ctx_gmac = EVP_CIPHER_CTX_new();
+	if(!gkcrypt->evp_ctx_key_stream || !gkcrypt->evp_ctx_gmac)
+	{
+		err = CHIAKI_ERR_MEMORY;
+		goto error_key_buf_cond;
+	}
+#endif
+
 	if(gkcrypt->key_buf)
 	{
 		err = chiaki_thread_create(&gkcrypt->key_buf_thread, gkcrypt_thread_func, gkcrypt);
@@ -90,6 +107,13 @@ error_key_buf_mutex:
 error_key_buf:
 	chiaki_aligned_free(gkcrypt->key_buf);
 error:
+#ifndef CHIAKI_LIB_ENABLE_MBEDTLS
+	if(gkcrypt->evp_ctx_key_stream)
+		EVP_CIPHER_CTX_free(gkcrypt->evp_ctx_key_stream);
+	if(gkcrypt->evp_ctx_gmac)
+		EVP_CIPHER_CTX_free(gkcrypt->evp_ctx_gmac);
+#endif
+	chiaki_mutex_fini(&gkcrypt->crypt_mutex);
 	return err;
 }
 
@@ -106,6 +130,13 @@ CHIAKI_EXPORT void chiaki_gkcrypt_fini(ChiakiGKCrypt *gkcrypt)
 		chiaki_mutex_fini(&gkcrypt->key_buf_mutex);
 		chiaki_aligned_free(gkcrypt->key_buf);
 	}
+#ifndef CHIAKI_LIB_ENABLE_MBEDTLS
+	if(gkcrypt->evp_ctx_key_stream)
+		EVP_CIPHER_CTX_free(gkcrypt->evp_ctx_key_stream);
+	if(gkcrypt->evp_ctx_gmac)
+		EVP_CIPHER_CTX_free(gkcrypt->evp_ctx_gmac);
+#endif
+	chiaki_mutex_fini(&gkcrypt->crypt_mutex);
 }
 
 static ChiakiErrorCode gkcrypt_gen_key_iv(ChiakiGKCrypt *gkcrypt, uint8_t index, const uint8_t *handshake_key, const uint8_t *ecdh_secret)
@@ -231,19 +262,25 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_gkcrypt_gen_key_stream(ChiakiGKCrypt *gkcry
 	}
 
 #else
-	EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+	chiaki_mutex_lock(&gkcrypt->crypt_mutex);
+	if(!gkcrypt->evp_ctx_key_stream)
+		gkcrypt->evp_ctx_key_stream = EVP_CIPHER_CTX_new();
+	EVP_CIPHER_CTX *ctx = gkcrypt->evp_ctx_key_stream;
 	if(!ctx)
+	{
+		chiaki_mutex_unlock(&gkcrypt->crypt_mutex);
 		return CHIAKI_ERR_UNKNOWN;
+	}
 
 	if(!EVP_EncryptInit_ex(ctx, EVP_aes_128_ecb(), NULL, gkcrypt->key_base, NULL))
 	{
-		EVP_CIPHER_CTX_free(ctx);
+		chiaki_mutex_unlock(&gkcrypt->crypt_mutex);
 		return CHIAKI_ERR_UNKNOWN;
 	}
 
 	if(!EVP_CIPHER_CTX_set_padding(ctx, 0))
 	{
-		EVP_CIPHER_CTX_free(ctx);
+		chiaki_mutex_unlock(&gkcrypt->crypt_mutex);
 		return CHIAKI_ERR_UNKNOWN;
 	}
 #endif
@@ -267,13 +304,9 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_gkcrypt_gen_key_stream(ChiakiGKCrypt *gkcry
 #else
 	int outl;
 	EVP_EncryptUpdate(ctx, buf, &outl, buf, (int)buf_size);
-	if(outl != buf_size)
-	{
-		EVP_CIPHER_CTX_free(ctx);
+	chiaki_mutex_unlock(&gkcrypt->crypt_mutex);
+	if(outl != (int)buf_size)
 		return CHIAKI_ERR_UNKNOWN;
-	}
-
-	EVP_CIPHER_CTX_free(ctx);
 #endif
 	return CHIAKI_ERR_SUCCESS;
 }
@@ -337,22 +370,55 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_gkcrypt_decrypt(ChiakiGKCrypt *gkcrypt, uin
 {
 	uint64_t padding_pre = key_pos % CHIAKI_GKCRYPT_BLOCK_SIZE;
 	size_t full_size = ((padding_pre + buf_size + CHIAKI_GKCRYPT_BLOCK_SIZE - 1) / CHIAKI_GKCRYPT_BLOCK_SIZE) * CHIAKI_GKCRYPT_BLOCK_SIZE;
+	uint64_t aligned_pos = key_pos - padding_pre;
 
-	uint8_t *key_stream = malloc(full_size);
-	if(!key_stream)
-		return CHIAKI_ERR_MEMORY;
-
-	ChiakiErrorCode err = chiaki_gkcrypt_get_key_stream(gkcrypt, key_pos - padding_pre, key_stream, full_size);
-	if(err != CHIAKI_ERR_SUCCESS)
+	if(gkcrypt->key_buf)
 	{
-		free(key_stream);
-		return err;
+		chiaki_mutex_lock(&gkcrypt->key_buf_mutex);
+		if(key_pos + buf_size > gkcrypt->last_key_pos)
+			gkcrypt->last_key_pos = key_pos + buf_size;
+		bool signal = gkcrypt_key_buf_should_generate(gkcrypt);
+		bool in_buf = aligned_pos >= gkcrypt->key_buf_key_pos_min
+			&& aligned_pos + full_size < gkcrypt->key_buf_key_pos_min + gkcrypt->key_buf_populated;
+		if(in_buf)
+		{
+			// XOR straight out of the circular key buffer: no allocation, no copy
+			size_t ks_offset = (size_t)(aligned_pos - gkcrypt->key_buf_key_pos_min + gkcrypt->key_buf_start_offset) % gkcrypt->key_buf_size;
+			ks_offset += (size_t)padding_pre;
+			size_t done = 0;
+			while(done < buf_size)
+			{
+				size_t pos = (ks_offset + done) % gkcrypt->key_buf_size;
+				size_t chunk = gkcrypt->key_buf_size - pos;
+				if(chunk > buf_size - done)
+					chunk = buf_size - done;
+				xor_bytes(buf + done, gkcrypt->key_buf + pos, chunk);
+				done += chunk;
+			}
+			chiaki_mutex_unlock(&gkcrypt->key_buf_mutex);
+			if(signal)
+				chiaki_cond_signal(&gkcrypt->key_buf_cond);
+			return CHIAKI_ERR_SUCCESS;
+		}
+		chiaki_mutex_unlock(&gkcrypt->key_buf_mutex);
+		if(signal)
+			chiaki_cond_signal(&gkcrypt->key_buf_cond);
 	}
 
-	xor_bytes(buf, key_stream + padding_pre, buf_size);
-	free(key_stream);
-
-	return CHIAKI_ERR_SUCCESS;
+	uint8_t key_stream_stack[2048];
+	uint8_t *key_stream = key_stream_stack;
+	if(full_size > sizeof(key_stream_stack))
+	{
+		key_stream = malloc(full_size);
+		if(!key_stream)
+			return CHIAKI_ERR_MEMORY;
+	}
+	ChiakiErrorCode err = chiaki_gkcrypt_get_key_stream(gkcrypt, aligned_pos, key_stream, full_size);
+	if(err == CHIAKI_ERR_SUCCESS)
+		xor_bytes(buf, key_stream + padding_pre, buf_size);
+	if(key_stream != key_stream_stack)
+		free(key_stream);
+	return err;
 }
 
 CHIAKI_EXPORT ChiakiErrorCode chiaki_gkcrypt_gmac(ChiakiGKCrypt *gkcrypt, uint64_t key_pos, const uint8_t *buf, size_t buf_size, uint8_t *gmac_out)
@@ -411,11 +477,22 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_gkcrypt_gmac(ChiakiGKCrypt *gkcrypt, uint64
 #else
 	ChiakiErrorCode ret = CHIAKI_ERR_SUCCESS;
 
-	EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+	chiaki_mutex_lock(&gkcrypt->crypt_mutex);
+	if(!gkcrypt->evp_ctx_gmac)
+		gkcrypt->evp_ctx_gmac = EVP_CIPHER_CTX_new();
+	EVP_CIPHER_CTX *ctx = gkcrypt->evp_ctx_gmac;
 	if(!ctx)
 	{
-		ret = CHIAKI_ERR_MEMORY;
-		goto fail;
+		chiaki_mutex_unlock(&gkcrypt->crypt_mutex);
+		return CHIAKI_ERR_MEMORY;
+	}
+
+	// a reused GCM context must be reset before re-init, or the previous
+	// operation's tag state leaks into the next one
+	if(!EVP_CIPHER_CTX_reset(ctx))
+	{
+		chiaki_mutex_unlock(&gkcrypt->crypt_mutex);
+		return CHIAKI_ERR_UNKNOWN;
 	}
 
 	if(!EVP_CipherInit_ex(ctx, EVP_aes_128_gcm(), NULL, NULL, NULL, 1))
@@ -456,8 +533,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_gkcrypt_gmac(ChiakiGKCrypt *gkcrypt, uint64
 	}
 
 fail_cipher:
-	EVP_CIPHER_CTX_free(ctx);
-fail:
+	chiaki_mutex_unlock(&gkcrypt->crypt_mutex);
 	return ret;
 #endif
 }

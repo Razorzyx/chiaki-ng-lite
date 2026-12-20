@@ -15,6 +15,11 @@ jobs:
   build-windows_x64-msys2:
     name: Build windows msys2 version
     runs-on: windows-latest
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 1G
+      CCACHE_COMPILERCHECK: content
+      CCACHE_BASEDIR: ${{ github.workspace }}
     defaults:
       run:
         shell: msys2 {0}
@@ -35,6 +40,7 @@ jobs:
           pacboy: >-
             ca-certificates:p
             cc:p
+            ccache:p
             cmake:p
             curl:p
             fast_float:p
@@ -66,6 +72,15 @@ jobs:
             vulkan:p
             vulkan-headers:p
             
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-msys2-mingw64-${{ hashFiles('CMakeLists.txt', 'gui/CMakeLists.txt', 'lib/CMakeLists.txt', 'third-party/CMakeLists.txt', 'cmake/**', '.github/workflows/build-msys2.yml') }}-${{ github.sha }}
+          restore-keys: |
+            ccache-msys2-mingw64-${{ hashFiles('CMakeLists.txt', 'gui/CMakeLists.txt', 'lib/CMakeLists.txt', 'third-party/CMakeLists.txt', 'cmake/**', '.github/workflows/build-msys2.yml') }}-
+            ccache-msys2-mingw64-
+
       - name: Install python protobuf and zip
         run: |
           pip install protobuf
@@ -93,12 +108,18 @@ jobs:
 
       - name: Configure chiaki-ng
         run: |
-          cmake -S . -B build -G "Ninja" -DCMAKE_BUILD_TYPE=Release -DCHIAKI_ENABLE_CLI=OFF
+          mkdir -p "$CCACHE_DIR"
+          ccache --zero-stats || true
+          cmake -S . -B build -G "Ninja" -DCMAKE_BUILD_TYPE=Release -DCHIAKI_ENABLE_CLI=OFF -DCHIAKI_ENABLE_TESTS=OFF -DCHIAKI_ENABLE_STEAMDECK_NATIVE=OFF -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
 
       - name: Build chiaki-ng
         run: |
-          cmake --build build --config Release --clean-first --target chiaki
+          cmake --build build --config Release --target chiaki
           
+      - name: ccache stats
+        if: always()
+        run: ccache --show-stats
+
       - name: Deploy chiaki-ng
         run: |
           ./scripts/deploy-windows-msys2.sh chiaki-ng-Win build/gui/chiaki.exe "${{ github.workspace }}/build/third-party/cpp-steam-tools" /mingw64 gui/src/qml

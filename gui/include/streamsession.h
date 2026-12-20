@@ -352,6 +352,19 @@ class StreamSession : public QObject
 		double GetAveragePacketLoss()	{ return average_packet_loss; }
 		quint64 DecoderFlushGeneration() const { return decoder_flush_generation.loadRelaxed(); }
 		int GetFramesLost()		{ return frames_lost; }
+		double GetRttMs()		{ return (double)session.rtt_us / 1000.0; }
+		unsigned int GetStreamWidth()	{ return session.connect_info.video_profile.width; }
+		unsigned int GetStreamHeight()	{ return session.connect_info.video_profile.height; }
+		unsigned int GetStreamMaxFps()	{ return session.connect_info.video_profile.max_fps; }
+		QString GetStreamCodecName()
+		{
+			switch(session.connect_info.video_profile.codec)
+			{
+				case CHIAKI_CODEC_H265: return QStringLiteral("H.265");
+				case CHIAKI_CODEC_H265_HDR: return QStringLiteral("H.265 HDR");
+				default: return QStringLiteral("H.264");
+			}
+		}
 		bool GetMuted()	{ return muted; }
 		void SetMuted(bool enable)	{ if (enable != muted) ToggleMute(); }
 		void SetAudioVolume(int volume) { audio_volume = volume; }

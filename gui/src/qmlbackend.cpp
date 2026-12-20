@@ -299,7 +299,7 @@ QmlBackend::QmlBackend(Settings *settings, QmlMainWindow *window)
     QObject *frame_obj = new QObject();
     frame_thread = new QThread(frame_obj);
     frame_thread->setObjectName("frame");
-    frame_thread->start();
+    frame_thread->start(QThread::HighPriority);
     frame_obj->moveToThread(frame_thread);
 
     PsnConnectionWorker *worker = new PsnConnectionWorker;
@@ -313,6 +313,7 @@ QmlBackend::QmlBackend(Settings *settings, QmlMainWindow *window)
     setConnectState(PsnConnectState::NotStarted);
     connect(settings_qml, &QmlSettings::audioVolumeChanged, this, &QmlBackend::updateAudioVolume);
     connect(settings_qml, &QmlSettings::placeboChanged, window, &QmlMainWindow::updatePlacebo);
+    connect(settings_qml, &QmlSettings::smooth30Changed, window, &QmlMainWindow::updatePlacebo);
         connect(settings_qml,
             &QmlSettings::vSyncEnabledChanged,
             window,
@@ -476,11 +477,17 @@ bool QmlBackend::prepareFrameForPresentation(ChiakiFfmpegFrame &frame, bool use_
         }
     }
 
-    AVFrame *sw_frame = av_frame_alloc();
-    if (!sw_frame)
-        return false;
+    // Persistent scratch (frame thread only): the transferred buffers are
+    // move_ref'd into frame.frame below, whose ownership passes to the
+    // window, so the scratch struct itself is never freed by the window.
+    if (!hw_transfer_scratch) {
+        hw_transfer_scratch = av_frame_alloc();
+        if (!hw_transfer_scratch)
+            return false;
+    }
+    av_frame_unref(hw_transfer_scratch);
 
-    if (av_hwframe_transfer_data(sw_frame, frame.frame, 0) < 0) {
+    if (av_hwframe_transfer_data(hw_transfer_scratch, frame.frame, 0) < 0) {
         bool should_log_failure = false;
         {
             QMutexLocker locker(&hw_transfer_state_mutex);
@@ -494,13 +501,12 @@ bool QmlBackend::prepareFrameForPresentation(ChiakiFfmpegFrame &frame, bool use_
             qCWarning(chiakiGui) << "Failed to transfer hardware frame for presentation:"
                                  << (format_name ? format_name : "unknown");
         }
-        av_frame_free(&sw_frame);
         return false;
     }
 
-    av_frame_copy_props(sw_frame, frame.frame);
-    av_frame_free(&frame.frame);
-    frame.frame = sw_frame;
+    av_frame_copy_props(hw_transfer_scratch, frame.frame);
+    av_frame_unref(frame.frame);
+    av_frame_move_ref(frame.frame, hw_transfer_scratch);
     return frame_has_planes(frame.frame);
 }
 
@@ -513,6 +519,7 @@ QmlBackend::~QmlBackend()
 #endif
     frame_thread->quit();
     frame_thread->wait();
+    av_frame_free(&hw_transfer_scratch);
     frame_thread->parent()->deleteLater();
     psn_connection_thread.quit();
     psn_connection_thread.wait();

@@ -131,6 +131,20 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_thread_set_name(ChiakiThread *thread, const
 	return CHIAKI_ERR_SUCCESS;
 }
 
+CHIAKI_EXPORT ChiakiErrorCode chiaki_thread_set_priority(ChiakiThread *thread, ChiakiThreadPriority priority)
+{
+#if _WIN32
+	int win_priority = priority == CHIAKI_THREAD_PRIORITY_ABOVE_NORMAL ? THREAD_PRIORITY_ABOVE_NORMAL : THREAD_PRIORITY_NORMAL;
+	if(!SetThreadPriority(thread->thread, win_priority))
+		return CHIAKI_ERR_THREAD;
+#else
+	// SCHED_OTHER priorities cannot be raised without privileges; nothing to do
+	(void)thread;
+	(void)priority;
+#endif
+	return CHIAKI_ERR_SUCCESS;
+}
+
 static ChiakiThreadAffinityFunc g_affinity_cb = NULL;
 static void *g_affinity_cb_user = NULL;
 

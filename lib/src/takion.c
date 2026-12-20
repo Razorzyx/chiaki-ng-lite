@@ -39,12 +39,13 @@
 // VERY similar to SCTP, see RFC 4960
 
 #define TAKION_A_RWND 0x19000
+#define TAKION_SO_RCVBUF (2 * 1024 * 1024) // local kernel receive buffer only; the a_rwnd announced to the console stays TAKION_A_RWND
 #define TAKION_OUTBOUND_STREAMS 0x64
 #define TAKION_INBOUND_STREAMS 0x64
 
 #define TAKION_REORDER_QUEUE_SIZE_EXP 4 // => 16 entries
-#define TAKION_AV_VIDEO_REORDER_QUEUE_SIZE_EXP 6 // => 64 entries
-#define TAKION_AV_REORDER_TIMEOUT_US 16000 // ~1 frame at 60fps
+#define TAKION_AV_VIDEO_REORDER_QUEUE_SIZE_EXP 8 // => 256 entries
+#define TAKION_AV_REORDER_TIMEOUT_US 6000
 
 #define TAKION_POSTPONE_PACKETS_SIZE 32
 
@@ -189,6 +190,34 @@ static ChiakiErrorCode takion_recv_message_cookie_ack(ChiakiTakion *takion);
 static void takion_handle_packet_av(ChiakiTakion *takion, uint8_t base_type, uint8_t *buf, size_t buf_size);
 static ChiakiErrorCode takion_read_extra_sock_messages(ChiakiTakion *takion);
 
+static void takion_set_dscp_ef(ChiakiTakion *takion, int family)
+{
+	const int dscp_ef = 46 << 2; // DSCP EF (46), ECN 0
+	int r;
+	if(family == AF_INET6)
+	{
+#ifdef IPV6_TCLASS
+		r = setsockopt(takion->sock, IPPROTO_IPV6, IPV6_TCLASS, (const CHIAKI_SOCKET_BUF_TYPE)&dscp_ef, sizeof(dscp_ef));
+#else
+		CHIAKI_LOGW(takion->log, "Takion cannot set DSCP EF: IPV6_TCLASS not supported on this platform, continuing without it");
+		return;
+#endif
+	}
+	else
+	{
+#ifdef IP_TOS
+		r = setsockopt(takion->sock, IPPROTO_IP, IP_TOS, (const CHIAKI_SOCKET_BUF_TYPE)&dscp_ef, sizeof(dscp_ef));
+#else
+		CHIAKI_LOGW(takion->log, "Takion cannot set DSCP EF: IP_TOS not supported on this platform, continuing without it");
+		return;
+#endif
+	}
+	if(r < 0)
+		CHIAKI_LOGW(takion->log, "Takion failed to setsockopt DSCP EF, continuing without it: " CHIAKI_SOCKET_ERROR_FMT, CHIAKI_SOCKET_ERROR_VALUE);
+	else
+		CHIAKI_LOGI(takion->log, "Takion set DSCP EF on socket");
+}
+
 CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_connect(ChiakiTakion *takion, ChiakiTakionConnectInfo *info, chiaki_socket_t *sock)
 {
 	ChiakiErrorCode ret = CHIAKI_ERR_SUCCESS;
@@ -261,13 +290,25 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_connect(ChiakiTakion *takion, Chiaki
 			CHIAKI_LOGE(takion->log, "Takion had problem reading extra messages from socket using PSN Connection with error: " CHIAKI_SOCKET_ERROR_FMT, CHIAKI_SOCKET_ERROR_VALUE);
 			goto error_sock;
 		}
-		const int rcvbuf_val = takion->a_rwnd;
+		const int rcvbuf_val = TAKION_SO_RCVBUF;
 		int r = setsockopt(takion->sock, SOL_SOCKET, SO_RCVBUF, (const CHIAKI_SOCKET_BUF_TYPE)&rcvbuf_val, sizeof(rcvbuf_val));
 		if(r < 0)
 		{
 			CHIAKI_LOGE(takion->log, "Takion failed to setsockopt SO_RCVBUF: " CHIAKI_SOCKET_ERROR_FMT, CHIAKI_SOCKET_ERROR_VALUE);
 			ret = CHIAKI_ERR_NETWORK;
 			goto error_sock;
+		}
+		{
+			struct sockaddr_storage local_addr;
+#ifdef _WIN32
+			int local_addr_len = (int)sizeof(local_addr);
+#else
+			socklen_t local_addr_len = sizeof(local_addr);
+#endif
+			int family = AF_INET;
+			if(getsockname(takion->sock, (struct sockaddr *)&local_addr, &local_addr_len) == 0)
+				family = local_addr.ss_family;
+			takion_set_dscp_ef(takion, family);
 		}
 
 #if defined(__APPLE__) && TARGET_OS_OSX
@@ -349,7 +390,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_connect(ChiakiTakion *takion, Chiaki
 			ret = CHIAKI_ERR_NETWORK;
 			goto error_pipe;
 		}
-		const int rcvbuf_val = takion->a_rwnd;
+		const int rcvbuf_val = TAKION_SO_RCVBUF;
 		int r = setsockopt(takion->sock, SOL_SOCKET, SO_RCVBUF, (const CHIAKI_SOCKET_BUF_TYPE)&rcvbuf_val, sizeof(rcvbuf_val));
 		if(r < 0)
 		{
@@ -357,6 +398,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_connect(ChiakiTakion *takion, Chiaki
 			ret = CHIAKI_ERR_NETWORK;
 			goto error_sock;
 		}
+		takion_set_dscp_ef(takion, info->sa->sa_family);
 		if(info->ip_dontfrag)
 		{
 #if defined(__APPLE__) && TARGET_OS_OSX
@@ -442,8 +484,14 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_connect(ChiakiTakion *takion, Chiaki
 	}
 
 	err = chiaki_thread_create(&takion->thread, takion_thread_func, takion);
+	if(err != CHIAKI_ERR_SUCCESS)
+	{
+		ret = err;
+		goto error_sock;
+	}
 
 	chiaki_thread_set_name(&takion->thread, "Chiaki Takion");
+	chiaki_thread_set_priority(&takion->thread, CHIAKI_THREAD_PRIORITY_ABOVE_NORMAL);
 
 	return CHIAKI_ERR_SUCCESS;
 
@@ -1192,13 +1240,7 @@ static void *takion_thread_func(void *user)
 			}
 			break;
 		}
-		uint8_t *resized_buf = realloc(buf, received_size);
-		if(!resized_buf)
-		{
-			free(buf);
-			continue;
-		}
-		takion_handle_packet(takion, resized_buf, received_size);
+		takion_handle_packet(takion, buf, received_size);
 	}
 
 	// Other threads (e.g. the heartbeat or an IDR request) may still send data, so stop them from using the send buffer first

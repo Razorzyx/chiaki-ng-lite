@@ -25,6 +25,24 @@ static double chiaki_ffmpeg_decoder_default_frame_duration_us(unsigned int max_f
 	return 1000000.0 / fps;
 }
 
+static enum AVPixelFormat chiaki_ffmpeg_decoder_get_format(AVCodecContext *codec_context, const enum AVPixelFormat *pix_fmts)
+{
+	ChiakiFfmpegDecoder *decoder = codec_context->opaque;
+	if(decoder && decoder->hw_pix_fmt != AV_PIX_FMT_NONE)
+	{
+		for(const enum AVPixelFormat *fmt = pix_fmts; *fmt != AV_PIX_FMT_NONE; fmt++)
+		{
+			if(*fmt == decoder->hw_pix_fmt)
+				return *fmt;
+		}
+		// a hardware decoder was requested and initialized, but the codec does not
+		// offer its pixel format: fail negotiation instead of silently decoding in software
+		CHIAKI_LOGE(decoder->log, "Hardware pixel format %s not offered by decoder, refusing software fallback", av_get_pix_fmt_name(decoder->hw_pix_fmt));
+		return AV_PIX_FMT_NONE;
+	}
+	return pix_fmts[0];
+}
+
 CHIAKI_EXPORT ChiakiErrorCode chiaki_ffmpeg_decoder_init(ChiakiFfmpegDecoder *decoder, ChiakiLog *log,
 		ChiakiCodec codec, unsigned int max_fps, const char *hw_decoder_name, AVBufferRef *hw_device_ctx,
 		ChiakiFfmpegFrameAvailable frame_available_cb, void *frame_available_cb_user)
@@ -67,6 +85,11 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_ffmpeg_decoder_init(ChiakiFfmpegDecoder *de
 		CHIAKI_LOGE(log, "Failed to alloc codec context");
 		goto error_mutex;
 	}
+
+	decoder->codec_context->opaque = decoder;
+	decoder->codec_context->thread_count = 1;
+	decoder->codec_context->flags |= AV_CODEC_FLAG_LOW_DELAY;
+	decoder->codec_context->get_format = chiaki_ffmpeg_decoder_get_format;
 
 	if(hw_decoder_name)
 	{

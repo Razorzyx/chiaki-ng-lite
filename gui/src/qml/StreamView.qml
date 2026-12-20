@@ -18,6 +18,12 @@ Item {
     readonly property bool useSeparateMenuWindow: Chiaki.window.runtimeRendererBackend === 1
     readonly property int streamMenuHeight: 200
     readonly property bool streamStatsVisible: Chiaki.settings.showStreamStats && Chiaki.session && !(menuController.open || menuController.closing) && !sessionLoading && !sessionError && !(Chiaki.settings.audioVideoDisabled & 0x02)
+
+    Shortcut {
+        sequence: Chiaki.settings.statsOverlayShortcut
+        context: Qt.ApplicationShortcut
+        onActivated: Chiaki.settings.showStreamStats = !Chiaki.settings.showStreamStats
+    }
     property int separateMenuX: 0
     property int separateMenuY: 0
     property int separateMenuWidth: 0

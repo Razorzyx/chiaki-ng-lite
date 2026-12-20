@@ -60,6 +60,10 @@ CHIAKI_EXPORT void chiaki_video_receiver_init(ChiakiVideoReceiver *video_receive
 	chiaki_mutex_init(&video_receiver->waiting_for_idr_mutex, false);
 	video_receiver->waiting_for_idr = false;
 	video_receiver->idr_request_last_ms = 0;
+	video_receiver->old_packet_log_last_ms = 0;
+	video_receiver->old_packet_log_suppressed = 0;
+	video_receiver->fec_waiting_log_last_ms = 0;
+	video_receiver->fec_waiting_log_suppressed = 0;
 	chiaki_mutex_init(&video_receiver->frames_lost_mutex, false);
 }
 
@@ -142,6 +146,19 @@ CHIAKI_EXPORT void chiaki_video_receiver_stream_info(ChiakiVideoReceiver *video_
 	}
 }
 
+// Returns true when the log line should be suppressed (at most one per second).
+static bool video_receiver_log_throttled(uint64_t *last_ms, unsigned int *suppressed)
+{
+	const uint64_t now_ms = chiaki_time_now_monotonic_ms();
+	if(now_ms - *last_ms < 1000)
+	{
+		(*suppressed)++;
+		return true;
+	}
+	*last_ms = now_ms;
+	return false;
+}
+
 CHIAKI_EXPORT void chiaki_video_receiver_av_packet(ChiakiVideoReceiver *video_receiver, ChiakiTakionAVPacket *packet)
 {
 	// old frame?
@@ -150,7 +167,11 @@ CHIAKI_EXPORT void chiaki_video_receiver_av_packet(ChiakiVideoReceiver *video_re
 	if(video_receiver->frame_index_cur >= 0
 		&& chiaki_seq_num_16_lt(frame_index, (ChiakiSeqNum16)video_receiver->frame_index_cur))
 	{
-		CHIAKI_LOGW(video_receiver->log, "Video Receiver received old frame packet");
+		if(!video_receiver_log_throttled(&video_receiver->old_packet_log_last_ms, &video_receiver->old_packet_log_suppressed))
+		{
+			CHIAKI_LOGW(video_receiver->log, "Video Receiver received old frame packet (%u suppressed)", video_receiver->old_packet_log_suppressed);
+			video_receiver->old_packet_log_suppressed = 0;
+		}
 		return;
 	}
 
@@ -252,7 +273,11 @@ static ChiakiErrorCode chiaki_video_receiver_flush_frame(ChiakiVideoReceiver *vi
 				}
 				else
 				{
-					CHIAKI_LOGW(video_receiver->log, "Video FEC failure, already waiting for requested IDR");
+					if(!video_receiver_log_throttled(&video_receiver->fec_waiting_log_last_ms, &video_receiver->fec_waiting_log_suppressed))
+					{
+						CHIAKI_LOGW(video_receiver->log, "Video FEC failure, already waiting for requested IDR (%u suppressed)", video_receiver->fec_waiting_log_suppressed);
+						video_receiver->fec_waiting_log_suppressed = 0;
+					}
 					video_receiver_retry_idr_request(video_receiver);
 				}
 				ChiakiEvent event = { 0 };

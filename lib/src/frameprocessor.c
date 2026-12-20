@@ -54,6 +54,7 @@ CHIAKI_EXPORT void chiaki_frame_processor_init(ChiakiFrameProcessor *frame_proce
 	frame_processor->units_fec_received = 0;
 	frame_processor->unit_slots = NULL;
 	frame_processor->unit_slots_size = 0;
+	frame_processor->unit_slots_capacity = 0;
 	frame_processor->flushed = true;
 	chiaki_stream_stats_reset(&frame_processor->stream_stats);
 }
@@ -75,8 +76,6 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_frame_processor_alloc_frame(ChiakiFrameProc
 	frame_processor->flushed = false;
 	frame_processor->units_source_expected = packet->units_in_frame_total - packet->units_in_frame_fec;
 	frame_processor->units_fec_expected = packet->units_in_frame_fec;
-	if(frame_processor->units_fec_expected < 1)
-		frame_processor->units_fec_expected = 1;
 
 	frame_processor->buf_size_per_unit = packet->data_size;
 	if(packet->is_video && packet->unit_index < frame_processor->units_source_expected)
@@ -105,27 +104,18 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_frame_processor_alloc_frame(ChiakiFrameProc
 		CHIAKI_LOGE(frame_processor->log, "Packet suggests more than %u unit slots", UNIT_SLOTS_MAX);
 		return CHIAKI_ERR_INVALID_DATA;
 	}
-	if(unit_slots_size_required != frame_processor->unit_slots_size)
+	if(unit_slots_size_required > frame_processor->unit_slots_capacity)
 	{
-		void *new_ptr = NULL;
-		if(frame_processor->unit_slots)
-		{
-			new_ptr = realloc(frame_processor->unit_slots, unit_slots_size_required * sizeof(ChiakiFrameUnit));
-			if(!new_ptr)
-				free(frame_processor->unit_slots);
-		}
-		else
-			new_ptr = malloc(unit_slots_size_required * sizeof(ChiakiFrameUnit));
-
-		frame_processor->unit_slots = new_ptr;
+		void *new_ptr = realloc(frame_processor->unit_slots, unit_slots_size_required * sizeof(ChiakiFrameUnit));
 		if(!new_ptr)
 		{
 			frame_processor->unit_slots_size = 0;
 			return CHIAKI_ERR_MEMORY;
 		}
-		else
-			frame_processor->unit_slots_size = unit_slots_size_required;
+		frame_processor->unit_slots = new_ptr;
+		frame_processor->unit_slots_capacity = unit_slots_size_required;
 	}
+	frame_processor->unit_slots_size = unit_slots_size_required;
 	memset(frame_processor->unit_slots, 0, frame_processor->unit_slots_size * sizeof(ChiakiFrameUnit));
 
 	if(frame_processor->unit_slots_size > SIZE_MAX / frame_processor->buf_stride_per_unit)
@@ -138,11 +128,13 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_frame_processor_alloc_frame(ChiakiFrameProc
 		if(!frame_processor->frame_buf)
 		{
 			frame_processor->frame_buf_size = 0;
+			frame_processor->unit_slots_size = 0;
 			return CHIAKI_ERR_MEMORY;
 		}
 		frame_processor->frame_buf_size = frame_buf_size_required;
 	}
-	memset(frame_processor->frame_buf, 0, frame_buf_size_required + CHIAKI_VIDEO_BUFFER_PADDING_SIZE);
+	// frame_buf is intentionally not zeroed here: put_unit zeroes each unit's
+	// padding tail and flush zeroes the decoder padding after the frame.
 
 	return CHIAKI_ERR_SUCCESS;
 }
@@ -186,6 +178,13 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_frame_processor_put_unit(ChiakiFrameProcess
 		memcpy(frame_processor->frame_buf + packet->unit_index * frame_processor->buf_stride_per_unit,
 				packet->data,
 				packet->data_size);
+		// FEC operates on buf_size_per_unit bytes per unit; the tail beyond
+		// data_size is encoder padding and must read as zero
+		if(packet->data_size < frame_processor->buf_size_per_unit)
+		{
+			memset(frame_processor->frame_buf + packet->unit_index * frame_processor->buf_stride_per_unit + packet->data_size,
+					0, frame_processor->buf_size_per_unit - packet->data_size);
+		}
 	}
 
 	if(packet->unit_index < frame_processor->units_source_expected)
@@ -205,7 +204,10 @@ CHIAKI_EXPORT void chiaki_frame_processor_report_packet_stats(ChiakiFrameProcess
 
 static ChiakiErrorCode chiaki_frame_processor_fec(ChiakiFrameProcessor *frame_processor)
 {
-	CHIAKI_LOGI(frame_processor->log, "Frame Processor received %u+%u / %u+%u units, attempting FEC",
+	if(frame_processor->units_fec_expected == 0)
+		return CHIAKI_ERR_FEC_FAILED; // frame has no FEC units, nothing to recover with
+
+	CHIAKI_LOGD(frame_processor->log, "Frame Processor received %u+%u / %u+%u units, attempting FEC",
 				frame_processor->units_source_received, frame_processor->units_fec_received,
 				frame_processor->units_source_expected, frame_processor->units_fec_expected);
 
@@ -247,7 +249,7 @@ static ChiakiErrorCode chiaki_frame_processor_fec(ChiakiFrameProcessor *frame_pr
 	else
 	{
 		err = CHIAKI_ERR_SUCCESS;
-		CHIAKI_LOGI(frame_processor->log, "FEC successful");
+		CHIAKI_LOGD(frame_processor->log, "FEC successful");
 
 		// restore unit sizes
 		for(size_t i=0; i<frame_processor->units_source_expected; i++)
@@ -272,7 +274,7 @@ static ChiakiErrorCode chiaki_frame_processor_fec(ChiakiFrameProcessor *frame_pr
 
 CHIAKI_EXPORT ChiakiFrameProcessorFlushResult chiaki_frame_processor_flush(ChiakiFrameProcessor *frame_processor, uint8_t **frame, size_t *frame_size)
 {
-	if(frame_processor->units_source_expected == 0 || frame_processor->flushed)
+	if(frame_processor->units_source_expected == 0 || frame_processor->flushed || !frame_processor->frame_buf)
 		return CHIAKI_FRAME_PROCESSOR_FLUSH_RESULT_FAILED;
 
 	//CHIAKI_LOGD(NULL, "source: %u, fec: %u",
@@ -309,6 +311,9 @@ CHIAKI_EXPORT ChiakiFrameProcessorFlushResult chiaki_frame_processor_flush(Chiak
 		memmove(frame_processor->frame_buf + cur, buf_ptr + 2, part_size);
 		cur += part_size;
 	}
+
+	// decoders may read up to CHIAKI_VIDEO_BUFFER_PADDING_SIZE past frame_size
+	memset(frame_processor->frame_buf + cur, 0, CHIAKI_VIDEO_BUFFER_PADDING_SIZE);
 
 	chiaki_stream_stats_frame(&frame_processor->stream_stats, (uint64_t)cur);
 

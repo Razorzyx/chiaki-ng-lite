@@ -9,6 +9,7 @@
 #include <QDir>
 #include <QMutex>
 #include <QAtomicInteger>
+#include <QByteArray>
 
 class QFile;
 class StreamSession;
@@ -22,10 +23,13 @@ class SessionLog
 		ChiakiLog log;
 		QFile *file;
 		QMutex file_mutex;
+		QByteArray file_buffer;
+		qint64 last_flush_ms = 0;
 		QAtomicInteger<bool> shutdown;
 		bool sanitize;
 
 		void Log(ChiakiLogLevel level, const char *msg);
+		void FlushFileLocked(); // requires file_mutex held
 
 	public:
 		SessionLog(StreamSession *session, uint32_t level_mask, const QString &filename, bool sanitize);

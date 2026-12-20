@@ -125,9 +125,18 @@ CHIAKI_EXPORT void chiaki_connect_video_profile_preset(ChiakiConnectVideoProfile
 	{
 		case CHIAKI_VIDEO_FPS_PRESET_30:
 			profile->max_fps = 30;
+			// Lite fork: leaner bitrates at 30 fps for weak Wi-Fi links
+			if(resolution == CHIAKI_VIDEO_RESOLUTION_PRESET_720p)
+				profile->bitrate = 15000;
+			else if(resolution == CHIAKI_VIDEO_RESOLUTION_PRESET_1080p)
+				profile->bitrate = 15000;
 			break;
 		case CHIAKI_VIDEO_FPS_PRESET_60:
 			profile->max_fps = 60;
+			if(resolution == CHIAKI_VIDEO_RESOLUTION_PRESET_720p)
+				profile->bitrate = 15000;
+			else if(resolution == CHIAKI_VIDEO_RESOLUTION_PRESET_1080p)
+				profile->bitrate = 20000;
 			break;
 		default:
 			profile->max_fps = 0;

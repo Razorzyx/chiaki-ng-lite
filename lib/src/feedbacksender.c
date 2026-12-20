@@ -234,11 +234,22 @@ static void feedback_sender_record_history(ChiakiFeedbackSender *feedback_sender
 			feedback_sender_history_event_pushed, feedback_sender);
 }
 
+typedef struct feedback_sender_wait_ctx_t
+{
+	ChiakiFeedbackSender *feedback_sender;
+	uint64_t *last_send_ms;
+} FeedbackSenderWaitCtx;
+
 static bool state_cond_check(void *user)
 {
-	ChiakiFeedbackSender *feedback_sender = user;
-	return feedback_sender->should_stop
-		|| feedback_sender->controller_state_changed;
+	FeedbackSenderWaitCtx *ctx = user;
+	ChiakiFeedbackSender *feedback_sender = ctx->feedback_sender;
+	if(feedback_sender->should_stop)
+		return true;
+	if(!feedback_sender->controller_state_changed && feedback_sender->history_packet_len == 0)
+		return false;
+	// coalesce bursts: only wake for a send once the minimum interval since the last packet elapsed
+	return chiaki_time_now_monotonic_ms() - *ctx->last_send_ms >= FEEDBACK_STATE_TIMEOUT_MIN_MS;
 }
 
 static void *feedback_sender_thread_func(void *user)
@@ -251,16 +262,29 @@ static void *feedback_sender_thread_func(void *user)
 		return NULL;
 
 	uint64_t last_feedback_state_ms = chiaki_time_now_monotonic_ms();
+	uint64_t last_send_ms = last_feedback_state_ms >= FEEDBACK_STATE_TIMEOUT_MIN_MS
+		? last_feedback_state_ms - FEEDBACK_STATE_TIMEOUT_MIN_MS : 0;
+	FeedbackSenderWaitCtx wait_ctx = { feedback_sender, &last_send_ms };
 	while(true)
 	{
-		if(feedback_sender->history_packet_len == 0)
+		uint64_t now_ms = chiaki_time_now_monotonic_ms();
+		bool min_elapsed = now_ms - last_send_ms >= FEEDBACK_STATE_TIMEOUT_MIN_MS;
+		bool state_due = now_ms - last_feedback_state_ms >= FEEDBACK_STATE_TIMEOUT_MAX_MS;
+		bool pending = feedback_sender->controller_state_changed || feedback_sender->history_packet_len > 0;
+		bool tail_due = feedback_sender->history_last_size > 0
+			&& feedback_sender->history_tail_resends < FEEDBACK_HISTORY_TAIL_COUNT
+			&& now_ms >= feedback_sender->history_last_sent_ms + feedback_history_tail_ms[feedback_sender->history_tail_resends];
+		if(!min_elapsed || (!pending && !state_due && !tail_due))
 		{
-			uint64_t now_ms = chiaki_time_now_monotonic_ms();
-			uint64_t next_timeout = FEEDBACK_STATE_TIMEOUT_MAX_MS;
-			if(now_ms - last_feedback_state_ms < FEEDBACK_STATE_TIMEOUT_MAX_MS)
-				next_timeout = FEEDBACK_STATE_TIMEOUT_MAX_MS - (now_ms - last_feedback_state_ms);
+			uint64_t next_timeout = state_due ? 0 : FEEDBACK_STATE_TIMEOUT_MAX_MS - (now_ms - last_feedback_state_ms);
+			if(!min_elapsed)
+			{
+				uint64_t gate_ms = FEEDBACK_STATE_TIMEOUT_MIN_MS - (now_ms - last_send_ms);
+				if(next_timeout == 0 || gate_ms < next_timeout)
+					next_timeout = gate_ms;
+			}
 			// wake up in time for the next tail resend of the last history packet
-			if(feedback_sender->history_tail_resends < FEEDBACK_HISTORY_TAIL_COUNT)
+			if(min_elapsed && feedback_sender->history_tail_resends < FEEDBACK_HISTORY_TAIL_COUNT)
 			{
 				uint64_t due_ms = feedback_sender->history_last_sent_ms + feedback_history_tail_ms[feedback_sender->history_tail_resends];
 				uint64_t until_due = due_ms > now_ms ? due_ms - now_ms : 0;
@@ -268,20 +292,17 @@ static void *feedback_sender_thread_func(void *user)
 					next_timeout = until_due;
 			}
 
-			err = chiaki_cond_timedwait_pred(&feedback_sender->state_cond, &feedback_sender->state_mutex, next_timeout, state_cond_check, feedback_sender);
+			err = chiaki_cond_timedwait_pred(&feedback_sender->state_cond, &feedback_sender->state_mutex, next_timeout, state_cond_check, &wait_ctx);
 			if(err != CHIAKI_ERR_SUCCESS && err != CHIAKI_ERR_TIMEOUT)
 				break;
-		}
-		else
-		{
-			err = CHIAKI_ERR_SUCCESS;
 		}
 
 		if(feedback_sender->should_stop)
 			break;
 
-		uint64_t now_ms = chiaki_time_now_monotonic_ms();
-		bool send_feedback_state = now_ms - last_feedback_state_ms >= FEEDBACK_STATE_TIMEOUT_MAX_MS;
+		now_ms = chiaki_time_now_monotonic_ms();
+		min_elapsed = now_ms - last_send_ms >= FEEDBACK_STATE_TIMEOUT_MIN_MS;
+		bool send_feedback_state = min_elapsed && now_ms - last_feedback_state_ms >= FEEDBACK_STATE_TIMEOUT_MAX_MS;
 		ChiakiControllerState state_now = feedback_sender->controller_state;
 		bool send_feedback_history = false;
 		uint8_t history_buf[CHIAKI_FEEDBACK_HISTORY_PACKET_BUF_SIZE];
@@ -289,9 +310,10 @@ static void *feedback_sender_thread_func(void *user)
 		uint8_t history_event_count = 0;
 		ChiakiSeqNum16 history_packet_seq_num = 0;
 
-		if(feedback_sender->controller_state_changed)
+		if(feedback_sender->controller_state_changed && min_elapsed)
 		{
-			// TODO: FEEDBACK_STATE_TIMEOUT_MIN_MS
+			// FEEDBACK_STATE_TIMEOUT_MIN_MS enforced by the gate above: while gated, the
+			// flag stays set and state_now is re-snapshotted at send time, coalescing the burst
 			feedback_sender->controller_state_changed = false;
 			send_feedback_state = true;
 
@@ -300,7 +322,7 @@ static void *feedback_sender_thread_func(void *user)
 				send_feedback_state = false;
 		} // else: timeout
 
-		if(feedback_sender->history_packet_len > 0)
+		if(min_elapsed && feedback_sender->history_packet_len > 0)
 		{
 			size_t packet_index = feedback_sender->history_packet_begin;
 			history_buf_size = feedback_sender->history_packet_sizes[packet_index];
@@ -319,7 +341,7 @@ static void *feedback_sender_thread_func(void *user)
 			feedback_sender->history_last_sent_ms = now_ms;
 			feedback_sender->history_tail_resends = 0;
 		}
-		else if(feedback_sender->history_last_size > 0
+		else if(min_elapsed && feedback_sender->history_last_size > 0
 			&& feedback_sender->history_tail_resends < FEEDBACK_HISTORY_TAIL_COUNT
 			&& now_ms >= feedback_sender->history_last_sent_ms + feedback_history_tail_ms[feedback_sender->history_tail_resends])
 		{
@@ -342,10 +364,12 @@ static void *feedback_sender_thread_func(void *user)
 		err = chiaki_mutex_lock(&feedback_sender->state_mutex);
 		if(err != CHIAKI_ERR_SUCCESS)
 			return NULL;
+		if(send_feedback_state || send_feedback_history)
+			last_send_ms = chiaki_time_now_monotonic_ms();
 		if(send_feedback_state)
 		{
 			feedback_sender->controller_state_prev = state_now;
-			last_feedback_state_ms = chiaki_time_now_monotonic_ms();
+			last_feedback_state_ms = last_send_ms;
 		}
 	}
 

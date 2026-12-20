@@ -53,6 +53,13 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_thread_create(ChiakiThread *thread, ChiakiT
 CHIAKI_EXPORT ChiakiErrorCode chiaki_thread_join(ChiakiThread *thread, void **retval);
 CHIAKI_EXPORT ChiakiErrorCode chiaki_thread_timedjoin(ChiakiThread *thread, void **retval, uint64_t timeout_ms);
 CHIAKI_EXPORT ChiakiErrorCode chiaki_thread_set_name(ChiakiThread *thread, const char *name);
+
+typedef enum {
+	CHIAKI_THREAD_PRIORITY_NORMAL,
+	CHIAKI_THREAD_PRIORITY_ABOVE_NORMAL
+} ChiakiThreadPriority;
+
+CHIAKI_EXPORT ChiakiErrorCode chiaki_thread_set_priority(ChiakiThread *thread, ChiakiThreadPriority priority);
 CHIAKI_EXPORT void chiaki_thread_set_affinity(ChiakiThreadName name);
 CHIAKI_EXPORT void chiaki_thread_set_affinity_cb(ChiakiThreadAffinityFunc func, void *user);
 

@@ -31,6 +31,8 @@ class QmlSettings : public QObject
     Q_PROPERTY(int echoSuppressLevel READ echoSuppressLevel WRITE setEchoSuppressLevel NOTIFY echoSuppressLevelChanged)
 #endif
     Q_PROPERTY(bool showStreamStats READ showStreamStats WRITE setShowStreamStats NOTIFY showStreamStatsChanged)
+    Q_PROPERTY(QString statsOverlayShortcut READ statsOverlayShortcut WRITE setStatsOverlayShortcut NOTIFY statsOverlayShortcutChanged)
+    Q_PROPERTY(bool smooth30 READ smooth30 WRITE setSmooth30 NOTIFY smooth30Changed)
     Q_PROPERTY(bool streamerMode READ streamerMode WRITE setStreamerMode NOTIFY streamerModeChanged)
     Q_PROPERTY(float hapticOverride READ hapticOverride WRITE setHapticOverride NOTIFY hapticOverrideChanged)
     Q_PROPERTY(int displayTargetContrast READ displayTargetContrast WRITE setDisplayTargetContrast NOTIFY displayTargetContrastChanged)
@@ -179,6 +181,10 @@ public:
 
     bool showStreamStats() const;
     void setShowStreamStats(bool enabled);
+    QString statsOverlayShortcut() const;
+    void setStatsOverlayShortcut(const QString &shortcut);
+    bool smooth30() const;
+    void setSmooth30(bool enabled);
 
     bool streamerMode() const;
     void setStreamerMode(bool enabled);
@@ -641,6 +647,8 @@ signals:
     void hapticOverrideChanged();
     void audioVideoDisabledChanged();
     void showStreamStatsChanged();
+    void statsOverlayShortcutChanged();
+    void smooth30Changed();
     void streamerModeChanged();
     void fpsLocalPS4Changed();
     void fpsRemotePS4Changed();

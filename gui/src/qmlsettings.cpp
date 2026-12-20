@@ -111,6 +111,28 @@ void QmlSettings::setShowStreamStats(bool enabled)
     emit showStreamStatsChanged();
 }
 
+QString QmlSettings::statsOverlayShortcut() const
+{
+    return settings->GetStatsOverlayShortcut();
+}
+
+void QmlSettings::setStatsOverlayShortcut(const QString &shortcut)
+{
+    settings->SetStatsOverlayShortcut(shortcut);
+    emit statsOverlayShortcutChanged();
+}
+
+bool QmlSettings::smooth30() const
+{
+    return settings->GetSmooth30();
+}
+
+void QmlSettings::setSmooth30(bool enabled)
+{
+    settings->SetSmooth30(enabled);
+    emit smooth30Changed();
+}
+
 bool QmlSettings::streamerMode() const
 {
     return settings->GetStreamerMode();

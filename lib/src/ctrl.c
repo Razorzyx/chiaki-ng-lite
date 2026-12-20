@@ -659,8 +659,8 @@ static void *ctrl_thread_func(void *user)
 				}
 				break;
 			}
-			CHIAKI_LOGI(ctrl->session->log, "CTRL RECEIVED");
-			chiaki_log_hexdump(ctrl->session->log, CHIAKI_LOG_INFO, ctrl->recv_buf + ctrl->recv_buf_size, received);
+			CHIAKI_LOGV(ctrl->session->log, "CTRL RECEIVED");
+			chiaki_log_hexdump(ctrl->session->log, CHIAKI_LOG_VERBOSE, ctrl->recv_buf + ctrl->recv_buf_size, received);
 		}
 
 

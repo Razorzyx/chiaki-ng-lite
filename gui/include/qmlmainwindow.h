@@ -58,6 +58,7 @@ class QmlMainWindow : public QWindow
     Q_OBJECT
     Q_PROPERTY(bool hasVideo READ hasVideo NOTIFY hasVideoChanged)
     Q_PROPERTY(int droppedFrames READ droppedFrames NOTIFY droppedFramesChanged)
+    Q_PROPERTY(int displayedFps READ displayedFps NOTIFY displayedFpsChanged)
     Q_PROPERTY(bool keepVideo READ keepVideo WRITE setKeepVideo NOTIFY keepVideoChanged)
     Q_PROPERTY(bool loadingTransitionComplete READ loadingTransitionComplete NOTIFY loadingTransitionCompleteChanged)
     Q_PROPERTY(VideoMode videoMode READ videoMode WRITE setVideoMode NOTIFY videoModeChanged)
@@ -110,6 +111,7 @@ public:
 
     bool hasVideo() const;
     int droppedFrames() const;
+    int displayedFps() const;
     void increaseDroppedFrames();
 
     bool directStream() const;
@@ -172,6 +174,7 @@ public slots:
 signals:
     void hasVideoChanged();
     void droppedFramesChanged();
+    void displayedFpsChanged();
     void keepVideoChanged();
     void videoModeChanged();
     void zoomFactorChanged();
@@ -278,6 +281,8 @@ private:
     const struct pl_filter_config *effectiveFrameMixerConfig(const struct pl_render_params *render_params = nullptr) const;
     bool effectiveFrameMixerEnabled(const struct pl_render_params *render_params = nullptr) const;
     bool configuredFrameMixerEnabledForScheduling() const;
+    bool effectiveBypassFrameQueue() const { return bypass_frame_queue && smooth30_queue_forced.loadAcquire() == 0; }
+    void refreshEffectiveBypass();
     bool has_video = false;
     struct pl_queue_params qparams;
     struct pl_frame_mix frame_mix;
@@ -290,6 +295,10 @@ private:
     quint64 placebo_queue_resets = 0;
     // Direct rendering retains the displayed mapping and replaces only pending input.
     bool bypass_frame_queue = true;
+    // Set on the GUI thread by refreshEffectiveBypass(): Smooth30 on a 30 fps
+    // stream forces the frame-queue path so the libplacebo mixer can run.
+    QAtomicInteger<int> smooth30_queue_forced = 0;
+    bool last_effective_bypass = true; // GUI thread only
     QMutex direct_frame_mutex;
     AVFrame *direct_pending_frame = nullptr;
     struct pl_frame direct_frame = {};
@@ -318,10 +327,12 @@ private:
     bool is_window_adjustable = false;
     bool is_stream_window_adjustable = false;
     QAtomicInteger<int> dropped_frames_current = 0;
+    int displayed_fps = 0;
+    QAtomicInteger<int> presented_frames_current = 0;
     bool going_full = false;
     VideoMode video_mode = VideoMode::Normal;
     float zoom_factor = 0;
-    VideoPreset video_preset = VideoPreset::HighQuality;
+    VideoPreset video_preset = VideoPreset::Fast;
     Settings *settings = {};
 
     QmlBackend *backend = {};
@@ -330,6 +341,7 @@ private:
     std::atomic<double> queue_depth_average{0.0};
     QAtomicInteger<int> queue_depth_cached = 0;
     double pending_frame_age = 0.0;
+    QAtomicInteger<qint64> last_stats_emit_us = 0;
     uint64_t last_placebo_reset_ts = 0;
     uint64_t pending_frame_stored_us = 0;
     mutable QMutex pending_frame_age_mutex;
@@ -465,6 +477,10 @@ private:
     const struct pl_hook *fsr_hook = nullptr;
     const struct pl_hook *fsrcnnx_hook_8 = nullptr;
     const struct pl_hook *fsrcnnx_hook_16 = nullptr;
+    bool fsr_hook_tried = false;
+    bool fsrcnnx_hook_8_tried = false;
+    bool fsrcnnx_hook_16_tried = false;
+    void ensureUpscalerHooks();
 
     struct {
         PFN_vkGetDeviceProcAddr vkGetDeviceProcAddr;
