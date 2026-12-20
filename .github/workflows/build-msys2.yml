@@ -40,7 +40,6 @@ jobs:
           pacboy: >-
             ca-certificates:p
             cc:p
-            ccache:p
             cmake:p
             curl:p
             fast_float:p
@@ -72,6 +71,10 @@ jobs:
             vulkan:p
             vulkan-headers:p
             
+      - name: Install ccache (optional)
+        continue-on-error: true
+        run: pacman -S --noconfirm --needed mingw-w64-x86_64-ccache
+
       - name: Restore ccache
         uses: actions/cache@v4
         with:
@@ -109,8 +112,12 @@ jobs:
       - name: Configure chiaki-ng
         run: |
           mkdir -p "$CCACHE_DIR"
-          ccache --zero-stats || true
-          cmake -S . -B build -G "Ninja" -DCMAKE_BUILD_TYPE=Release -DCHIAKI_ENABLE_CLI=OFF -DCHIAKI_ENABLE_TESTS=OFF -DCHIAKI_ENABLE_STEAMDECK_NATIVE=OFF -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          LAUNCHER=""
+          if command -v ccache >/dev/null 2>&1; then
+            ccache --zero-stats || true
+            LAUNCHER="-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache"
+          fi
+          cmake -S . -B build -G "Ninja" -DCMAKE_BUILD_TYPE=Release -DCHIAKI_ENABLE_CLI=OFF -DCHIAKI_ENABLE_TESTS=OFF -DCHIAKI_ENABLE_STEAMDECK_NATIVE=OFF $LAUNCHER
 
       - name: Build chiaki-ng
         run: |
@@ -118,7 +125,7 @@ jobs:
           
       - name: ccache stats
         if: always()
-        run: ccache --show-stats
+        run: ccache --show-stats || true
 
       - name: Deploy chiaki-ng
         run: |
