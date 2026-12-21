@@ -35,10 +35,13 @@ static enum AVPixelFormat chiaki_ffmpeg_decoder_get_format(AVCodecContext *codec
 			if(*fmt == decoder->hw_pix_fmt)
 				return *fmt;
 		}
-		// a hardware decoder was requested and initialized, but the codec does not
-		// offer its pixel format: fail negotiation instead of silently decoding in software
-		CHIAKI_LOGE(decoder->log, "Hardware pixel format %s not offered by decoder, refusing software fallback", av_get_pix_fmt_name(decoder->hw_pix_fmt));
-		return AV_PIX_FMT_NONE;
+		// a hardware decoder was requested and initialized, but its pixel format is
+		// not in the offered list: delegate to FFmpeg's default negotiation, which
+		// still selects the hardware format (and sets up its frames context) when the
+		// codec supports it, and only falls back to software when it truly cannot.
+		// Failing negotiation here would leave the session without any video frames.
+		CHIAKI_LOGW(decoder->log, "Hardware pixel format %s not in offered list, using default format negotiation", av_get_pix_fmt_name(decoder->hw_pix_fmt));
+		return avcodec_default_get_format(codec_context, pix_fmts);
 	}
 	return pix_fmts[0];
 }
