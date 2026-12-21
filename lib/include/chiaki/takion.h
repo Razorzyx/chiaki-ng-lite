@@ -117,6 +117,7 @@ typedef struct chiaki_takion_connect_info_t
 	bool enable_dualsense;
 	uint8_t protocol_version;
 	bool close_socket; // close socket when finishing takion
+	uint64_t rtt_us; // measured round-trip time for resend timing, 0 = unknown
 } ChiakiTakionConnectInfo;
 
 
@@ -157,6 +158,19 @@ typedef struct chiaki_takion_t
 	bool video_queue_initialized;
 	int64_t video_queue_head_wait_start_us;
 	uint64_t video_queue_head_wait_seq_num;
+	// Units of the video frame most recently dispatched from video_queue.
+	// Together with the units still buffered in the queue this proves a
+	// frame complete (FEC-sufficient) so a gap in front of it can be
+	// skipped without waiting for the reorder timeout. Only touched by
+	// the Takion thread. The bitmap covers the 2048 units a video frame
+	// can carry (11-bit unit index); frames beyond that, or with
+	// inconsistent unit metadata, set units_source_expected to 0, which
+	// disables the proof and keeps the timeout behavior.
+	ChiakiSeqNum16 video_queue_frame_index;
+	uint16_t video_queue_frame_units_delivered;
+	uint16_t video_queue_frame_units_source_expected;
+	uint64_t video_queue_frame_units_delivered_bitmap[32];
+	bool video_queue_frame_tracked;
 	ChiakiTakionSendBuffer send_buffer;
 	/**
 	 * send_buffer only exists from the end of the handshake until the receive loop ends.
@@ -187,6 +201,8 @@ typedef struct chiaki_takion_t
 	ChiakiKeyState key_state;
 
 	bool enable_dualsense;
+
+	uint64_t rtt_us; // from ChiakiTakionConnectInfo, 0 = unknown
 } ChiakiTakion;
 
 

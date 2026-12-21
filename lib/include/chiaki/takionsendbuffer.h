@@ -27,6 +27,9 @@ typedef struct chiaki_takion_send_buffer_t
 	ChiakiLog *log;
 	ChiakiTakion *takion;
 
+	uint64_t rto_ms; // resend timeout derived from the measured RTT
+	uint64_t tries_max; // resends before giving up on a packet
+
 	ChiakiTakionSendBufferPacket *packets;
 	size_t packets_size; // allocated size
 	size_t packets_count; // current count

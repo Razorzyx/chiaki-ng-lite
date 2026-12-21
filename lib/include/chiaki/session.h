@@ -151,6 +151,11 @@ typedef struct chiaki_video_fec_failure_event_t
 {
 	int32_t frame_index;
 	bool idr_request_sent;
+	// True when no IDR was requested on purpose: a first, isolated FEC
+	// failure defers the IDR request pending reference-frame recovery
+	// (two-stage IDR). Unlike a failed IDR send (idr_request_sent false,
+	// idr_deferred false), this must not trigger an immediate IDR retry.
+	bool idr_deferred;
 } ChiakiVideoFecFailureEvent;
 
 typedef enum {

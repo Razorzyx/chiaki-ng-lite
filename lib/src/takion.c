@@ -45,7 +45,15 @@
 
 #define TAKION_REORDER_QUEUE_SIZE_EXP 4 // => 16 entries
 #define TAKION_AV_VIDEO_REORDER_QUEUE_SIZE_EXP 8 // => 256 entries
-#define TAKION_AV_REORDER_TIMEOUT_US 6000
+#define TAKION_AV_REORDER_TIMEOUT_US 16000
+
+// Max units per video frame the early-release proof tracks (11-bit unit index)
+#define TAKION_AV_EARLY_RELEASE_MAX_UNITS 2048
+
+// Max packets received per select wakeup: after the first packet, drain
+// whatever else is already queued on the socket instead of paying a
+// select round-trip per packet during a burst
+#define TAKION_RECV_BATCH_MAX 32
 
 #define TAKION_POSTPONE_PACKETS_SIZE 32
 
@@ -251,6 +259,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_connect(ChiakiTakion *takion, Chiaki
 	takion->gkcrypt_remote = NULL;
 	takion->cb = info->cb;
 	takion->cb_user = info->cb_user;
+	takion->rtt_us = info->rtt_us;
 	takion->a_rwnd = TAKION_A_RWND;
 
 	takion->tag_local = chiaki_random_32(); // 0x4823
@@ -1019,9 +1028,157 @@ static void takion_av_drop(uint64_t seq_num, void *elem_user, void *cb_user)
 }
 
 /**
+ * Track the units dispatched from the video queue per frame, for the
+ * early-release proof in takion_av_queue_frame_complete().
+ */
+static void takion_av_track_dispatched(ChiakiTakion *takion, ChiakiTakionAVPacket *packet)
+{
+	bool valid = packet->units_in_frame_total > 0
+		&& packet->units_in_frame_total <= TAKION_AV_EARLY_RELEASE_MAX_UNITS
+		&& packet->units_in_frame_fec <= packet->units_in_frame_total
+		&& packet->unit_index < packet->units_in_frame_total;
+	uint16_t source_expected = valid ? (uint16_t)(packet->units_in_frame_total - packet->units_in_frame_fec) : 0;
+
+	if(takion->video_queue_frame_tracked && packet->frame_index == takion->video_queue_frame_index)
+	{
+		if(!valid || source_expected != takion->video_queue_frame_units_source_expected)
+		{
+			// inconsistent unit metadata: disable the proof for this frame
+			takion->video_queue_frame_units_source_expected = 0;
+			return;
+		}
+	}
+	else if(!takion->video_queue_frame_tracked || chiaki_seq_num_16_gt(packet->frame_index, takion->video_queue_frame_index))
+	{
+		takion->video_queue_frame_tracked = true;
+		takion->video_queue_frame_index = packet->frame_index;
+		takion->video_queue_frame_units_delivered = 0;
+		takion->video_queue_frame_units_source_expected = source_expected;
+		memset(takion->video_queue_frame_units_delivered_bitmap, 0, sizeof(takion->video_queue_frame_units_delivered_bitmap));
+		if(!valid)
+			return;
+	}
+	else
+	{
+		// older frame than the tracked one; the ordered queue should not
+		// dispatch these, and they must not pollute the tracked frame
+		return;
+	}
+
+	uint64_t mask = (uint64_t)1 << (packet->unit_index & 63);
+	uint64_t *word = &takion->video_queue_frame_units_delivered_bitmap[packet->unit_index >> 6];
+	if(!(*word & mask))
+	{
+		*word |= mask;
+		takion->video_queue_frame_units_delivered++;
+	}
+}
+
+/**
+ * Find the first buffered entry of the queue (smallest offset from begin
+ * that is set). Returns false when the queue holds no entry.
+ */
+static bool takion_av_queue_first_buffered(ChiakiReorderQueue *queue, uint64_t *index_out)
+{
+	uint64_t index = 0;
+	while(index < queue->count)
+	{
+		uint64_t seq_num_peek;
+		void *entry_user;
+		if(chiaki_reorder_queue_peek(queue, index, &seq_num_peek, &entry_user))
+		{
+			*index_out = index;
+			return true;
+		}
+		index++;
+	}
+	return false;
+}
+
+/**
+ * Prove that the earliest buffered frame is already complete: the units
+ * dispatched for it plus the units still buffered in the queue reach the
+ * source-unit count, so the frame processor can finish the frame (with
+ * FEC when source units are missing) without the packet(s) lost in the
+ * gap. The frame processor indexes units by unit_index, so delivering
+ * the buffered units out of packet order is safe.
+ *
+ * Only the earliest buffered frame counts: a later complete frame never
+ * justifies abandoning an earlier, still incomplete one. Any doubt
+ * (inconsistent unit metadata, a frame older than the tracked one, unit
+ * counts beyond the tracked bitmap) returns false and the caller keeps
+ * the reorder-timeout behavior.
+ *
+ * @param skipped_out receives the offset of the first buffered entry,
+ * i.e. how many missing packets the gap skip would jump over
+ */
+static bool takion_av_queue_frame_complete(ChiakiTakion *takion, ChiakiReorderQueue *queue, uint64_t *skipped_out)
+{
+	uint64_t first;
+	if(!takion_av_queue_first_buffered(queue, &first))
+		return false;
+
+	uint64_t seq_num_peek;
+	TakionAVPacketEntry *first_entry;
+	if(!chiaki_reorder_queue_peek(queue, first, &seq_num_peek, (void **)&first_entry))
+		return false;
+
+	ChiakiSeqNum16 frame_index = first_entry->packet.frame_index;
+	uint16_t total = first_entry->packet.units_in_frame_total;
+	uint16_t fec = first_entry->packet.units_in_frame_fec;
+	if(total == 0 || total > TAKION_AV_EARLY_RELEASE_MAX_UNITS || fec > total)
+		return false;
+	uint16_t source_expected = (uint16_t)(total - fec);
+	if(source_expected == 0)
+		return false;
+
+	uint64_t seen[TAKION_AV_EARLY_RELEASE_MAX_UNITS / 64] = { 0 };
+	uint32_t available = 0;
+	if(takion->video_queue_frame_tracked && takion->video_queue_frame_index == frame_index)
+	{
+		if(takion->video_queue_frame_units_source_expected != source_expected)
+			return false;
+		memcpy(seen, takion->video_queue_frame_units_delivered_bitmap, sizeof(seen));
+		available = takion->video_queue_frame_units_delivered;
+	}
+	else if(takion->video_queue_frame_tracked && chiaki_seq_num_16_lt(frame_index, takion->video_queue_frame_index))
+	{
+		return false;
+	}
+
+	for(uint64_t i=first; i<queue->count; i++)
+	{
+		TakionAVPacketEntry *entry;
+		if(!chiaki_reorder_queue_peek(queue, i, &seq_num_peek, (void **)&entry))
+			continue;
+		if(entry->packet.frame_index != frame_index)
+			continue;
+		if(entry->packet.units_in_frame_total != total || entry->packet.units_in_frame_fec != fec)
+			return false;
+		if(entry->packet.unit_index >= total)
+			return false;
+		uint64_t mask = (uint64_t)1 << (entry->packet.unit_index & 63);
+		uint64_t *word = &seen[entry->packet.unit_index >> 6];
+		if(!(*word & mask))
+		{
+			*word |= mask;
+			available++;
+		}
+	}
+
+	if(available < source_expected)
+		return false;
+
+	*skipped_out = first;
+	return true;
+}
+
+/**
  * Pull and dispatch all in-order entries from the given AV queue.
- * If the head packet is missing, wait up to TAKION_AV_REORDER_TIMEOUT_US before
- * skipping it, then retry. This handles WiFi jitter without stalling on lost packets.
+ * If the head packet is missing but the buffered units already complete
+ * the frame (FEC-sufficient), skip the gap immediately. Otherwise wait
+ * up to TAKION_AV_REORDER_TIMEOUT_US before skipping it, then retry.
+ * This handles WiFi jitter without stalling on lost packets.
  */
 static void takion_av_queue_flush_with_timeout(ChiakiTakion *takion, ChiakiReorderQueue *queue,
 		int64_t *head_wait_start_us, uint64_t *head_wait_seq_num)
@@ -1045,6 +1202,7 @@ static void takion_av_queue_flush_with_timeout(ChiakiTakion *takion, ChiakiReord
 				event.av = &entry->packet;
 				takion->cb(&event, takion->cb_user);
 			}
+			takion_av_track_dispatched(takion, &entry->packet);
 			free(entry->buf);
 			free(entry);
 		}
@@ -1054,6 +1212,24 @@ static void takion_av_queue_flush_with_timeout(ChiakiTakion *takion, ChiakiReord
 
 		if(chiaki_reorder_queue_count(queue) == 0)
 			break;
+
+		// Head slot is missing, but the buffered units may already
+		// complete the frame: skip the gap now instead of holding the
+		// frame for the reorder timeout. The missing packet is not
+		// needed anymore (FEC covers it); a late copy of it falls
+		// behind the advanced queue begin and is dropped on push.
+		uint64_t early_skipped;
+		if(takion_av_queue_frame_complete(takion, queue, &early_skipped))
+		{
+			CHIAKI_LOGD(takion->log, "Takion AV reorder early release: frame complete, skipping %llu missing packet(s) before %#llx",
+				(unsigned long long)early_skipped,
+				(unsigned long long)queue->seq_num_add(queue->begin, early_skipped));
+			queue->begin = queue->seq_num_add(queue->begin, early_skipped);
+			queue->count -= early_skipped;
+			*head_wait_start_us = 0;
+			made_progress = true;
+			continue;
+		}
 
 		if(*head_wait_start_us != 0 && queue->begin != *head_wait_seq_num)
 		{
@@ -1085,16 +1261,8 @@ static void takion_av_queue_flush_with_timeout(ChiakiTakion *takion, ChiakiReord
 
 		// Timeout exceeded: skip directly to the first buffered packet so startup
 		// and burst reordering only pay a single timeout.
-		uint64_t skipped = 0;
-		while(skipped < queue->count)
-		{
-			uint64_t seq_num_peek;
-			void *entry_user;
-			if(chiaki_reorder_queue_peek(queue, skipped, &seq_num_peek, &entry_user))
-				break;
-			skipped++;
-		}
-		if(skipped >= queue->count)
+		uint64_t skipped;
+		if(!takion_av_queue_first_buffered(queue, &skipped))
 			break;
 
 		CHIAKI_LOGD(takion->log, "Takion AV reorder timeout: skipping %llu missing packet(s) before %#llx",
@@ -1150,6 +1318,11 @@ static void *takion_thread_func(void *user)
 	takion->video_queue_initialized = false;
 	takion->video_queue_head_wait_start_us = 0;
 	takion->video_queue_head_wait_seq_num = 0;
+	takion->video_queue_frame_tracked = false;
+	takion->video_queue_frame_index = 0;
+	takion->video_queue_frame_units_delivered = 0;
+	takion->video_queue_frame_units_source_expected = 0;
+	memset(takion->video_queue_frame_units_delivered_bitmap, 0, sizeof(takion->video_queue_frame_units_delivered_bitmap));
 
 	uint32_t seq_num_remote_initial;
 	if(takion_handshake(takion, &seq_num_remote_initial) != CHIAKI_ERR_SUCCESS)
@@ -1218,29 +1391,60 @@ static void *takion_thread_func(void *user)
 			takion->postponed_packets_count = 0;
 		}
 
-		size_t received_size = 1500;
-		uint8_t *buf = malloc(received_size); // TODO: no malloc?
-		if(!buf)
-			break;
 		uint64_t recv_timeout_ms = takion_av_queues_next_timeout_ms(takion);
 		if(recv_timeout_ms == 0)
 		{
-			free(buf);
 			takion_av_queues_flush_with_timeout(takion);
 			continue;
 		}
-		ChiakiErrorCode err = takion_recv(takion, buf, &received_size, recv_timeout_ms);
-		if(err != CHIAKI_ERR_SUCCESS)
+
+		// Receive one packet with the reorder-aware timeout, then drain
+		// up to TAKION_RECV_BATCH_MAX - 1 further packets that are
+		// already queued on the socket (zero-timeout selects, so the
+		// drain never blocks beyond what is available). Bursts from the
+		// console then cost one select round-trip per batch instead of
+		// one per packet; packet order and error handling are unchanged.
+		bool recv_stop = false;
+		for(int batch=0; batch<TAKION_RECV_BATCH_MAX; batch++)
 		{
-			free(buf);
-			if(err == CHIAKI_ERR_TIMEOUT)
+			size_t received_size = 1500;
+			uint8_t *buf = malloc(received_size); // TODO: no malloc?
+			if(!buf)
 			{
-				takion_av_queues_flush_with_timeout(takion);
-				continue;
+				recv_stop = true;
+				break;
 			}
-			break;
+			ChiakiErrorCode err = takion_recv(takion, buf, &received_size, batch == 0 ? recv_timeout_ms : 0);
+			if(err != CHIAKI_ERR_SUCCESS)
+			{
+				free(buf);
+				if(err == CHIAKI_ERR_TIMEOUT)
+				{
+					// batch == 0: the wait timed out, flush the AV
+					// queues like before. Later batches: the socket is
+					// drained; the outer loop recomputes the timeout
+					// and flushes through its zero-timeout path.
+					if(batch == 0)
+						takion_av_queues_flush_with_timeout(takion);
+				}
+				else
+					recv_stop = true;
+				break;
+			}
+			takion_handle_packet(takion, buf, received_size);
+
+			// The housekeeping at the top of the outer loop must run
+			// before any further packet is handled when crypt has just
+			// become available (queued data packets need their MACs
+			// re-checked before a later packet can flush them) or when
+			// postponed packets are waiting (they are older than any
+			// packet still on the socket and must be handled first).
+			if((takion->enable_crypt && !crypt_available && takion->gkcrypt_remote)
+				|| (takion->postponed_packets && takion->gkcrypt_remote))
+				break;
 		}
-		takion_handle_packet(takion, buf, received_size);
+		if(recv_stop)
+			break;
 	}
 
 	// Other threads (e.g. the heartbeat or an IDR request) may still send data, so stop them from using the send buffer first

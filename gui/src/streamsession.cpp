@@ -2458,6 +2458,13 @@ void StreamSession::Event(ChiakiEvent *event)
 			{
 				CHIAKI_LOGW(log.GetChiakiLog(), "Video FEC failure, waiting for requested IDR");
 			}
+			else if(event->video_fec_failure.idr_deferred)
+			{
+				// two-stage IDR: a first, isolated FEC failure defers the
+				// IDR request pending reference recovery; requesting an
+				// IDR here would defeat the deferral
+				CHIAKI_LOGW(log.GetChiakiLog(), "Video FEC failure, IDR request deferred pending reference recovery");
+			}
 			else
 			{
 				CHIAKI_LOGW(log.GetChiakiLog(), "Video FEC failure, retrying IDR request after send failure");

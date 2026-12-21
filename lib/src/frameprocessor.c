@@ -56,6 +56,7 @@ CHIAKI_EXPORT void chiaki_frame_processor_init(ChiakiFrameProcessor *frame_proce
 	frame_processor->unit_slots_size = 0;
 	frame_processor->unit_slots_capacity = 0;
 	frame_processor->flushed = true;
+	frame_processor->frame_delivered = false;
 	chiaki_stream_stats_reset(&frame_processor->stream_stats);
 }
 
@@ -97,6 +98,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_frame_processor_alloc_frame(ChiakiFrameProc
 
 	frame_processor->units_source_received = 0;
 	frame_processor->units_fec_received = 0;
+	frame_processor->frame_delivered = false;
 
 	size_t unit_slots_size_required = frame_processor->units_source_expected + frame_processor->units_fec_expected;
 	if(unit_slots_size_required > UNIT_SLOTS_MAX)
@@ -199,7 +201,13 @@ CHIAKI_EXPORT void chiaki_frame_processor_report_packet_stats(ChiakiFrameProcess
 {
 	uint64_t received = frame_processor->units_source_received + frame_processor->units_fec_received;
 	uint64_t expected = frame_processor->units_source_expected + frame_processor->units_fec_expected;
-	chiaki_packet_stats_push_generation(packet_stats, received, expected - received);
+	uint64_t lost = expected > received ? expected - received : 0;
+	// Wire loss of a frame that was still delivered (complete, or recovered
+	// by FEC) is tagged as recovered: congestion reporting counts only a
+	// fraction of it, while local statistics keep the raw numbers.
+	// Frames that failed FEC (or were never flushed) count in full.
+	uint64_t lost_recovered = frame_processor->frame_delivered ? lost : 0;
+	chiaki_packet_stats_push_generation_fec(packet_stats, received, lost, lost_recovered);
 }
 
 static ChiakiErrorCode chiaki_frame_processor_fec(ChiakiFrameProcessor *frame_processor)
@@ -272,6 +280,42 @@ static ChiakiErrorCode chiaki_frame_processor_fec(ChiakiFrameProcessor *frame_pr
 	return err;
 }
 
+CHIAKI_EXPORT bool chiaki_frame_processor_peek_first_unit(ChiakiFrameProcessor *frame_processor, uint8_t **data, size_t *size)
+{
+	if(frame_processor->units_source_expected == 0 || frame_processor->flushed || !frame_processor->frame_buf || frame_processor->unit_slots_size == 0)
+		return false;
+
+	ChiakiFrameUnit *unit = frame_processor->unit_slots;
+	if(unit->data_size < 2)
+		return false;
+
+	*data = frame_processor->frame_buf + 2;
+	*size = unit->data_size - 2;
+	return *size > 0;
+}
+
+CHIAKI_EXPORT void chiaki_frame_processor_discard_frame(ChiakiFrameProcessor *frame_processor)
+{
+	if(frame_processor->units_source_expected == 0 || frame_processor->flushed || !frame_processor->frame_buf)
+		return;
+
+	// account the received source bytes like flush() accounts the
+	// assembled frame, minus the units FEC would have recovered
+	size_t cur = 0;
+	for(size_t i=0; i<frame_processor->units_source_expected; i++)
+	{
+		ChiakiFrameUnit *unit = frame_processor->unit_slots + i;
+		if(unit->data_size >= 2)
+			cur += unit->data_size - 2;
+	}
+	chiaki_stream_stats_frame(&frame_processor->stream_stats, (uint64_t)cur);
+
+	frame_processor->frame_delivered = false;
+	// only statistics are of interest from here on; put_unit() keeps
+	// counting late units of this frame but no longer copies their data
+	frame_processor->flushed = true;
+}
+
 CHIAKI_EXPORT ChiakiFrameProcessorFlushResult chiaki_frame_processor_flush(ChiakiFrameProcessor *frame_processor, uint8_t **frame, size_t *frame_size)
 {
 	if(frame_processor->units_source_expected == 0 || frame_processor->flushed || !frame_processor->frame_buf)
@@ -290,6 +334,8 @@ CHIAKI_EXPORT ChiakiFrameProcessorFlushResult chiaki_frame_processor_flush(Chiak
 		else
 			result = CHIAKI_FRAME_PROCESSOR_FLUSH_RESULT_FEC_FAILED;
 	}
+	frame_processor->frame_delivered = result == CHIAKI_FRAME_PROCESSOR_FLUSH_RESULT_SUCCESS
+		|| result == CHIAKI_FRAME_PROCESSOR_FLUSH_RESULT_FEC_SUCCESS;
 
 	size_t cur = 0;
 	for(size_t i=0; i<frame_processor->units_source_expected; i++)

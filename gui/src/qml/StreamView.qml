@@ -81,7 +81,31 @@ Item {
             sessionPinDialogActive ||
             separateSessionPinWindow.visible
         );
+        updateOverlayUiVisible();
     }
+
+    // Broader than interaction: any stream-overlay UI that must be
+    // composited over the video (loading/error view, cant-display
+    // message, network indicator). The C++ side only attaches the
+    // fullscreen QML overlay while this is true (plus a fade grace).
+    function updateOverlayUiVisible() {
+        Chiaki.window.setOverlayUiVisible(
+            menuController.open ||
+            menuController.closing ||
+            sessionStopDialogActive ||
+            separateSessionStopWindow.visible ||
+            sessionPinDialogActive ||
+            separateSessionPinWindow.visible ||
+            sessionLoading ||
+            sessionError ||
+            (Chiaki.settings.audioVideoDisabled & 0x02) !== 0 ||
+            cantDisplayMessage.visible ||
+            networkIndicatorTimer.running
+        );
+    }
+
+    onSessionLoadingChanged: updateOverlayUiVisible()
+    onSessionErrorChanged: updateOverlayUiVisible()
 
     StackView.onActivating: {
         Chiaki.window.keepVideo = true;
@@ -259,6 +283,7 @@ Item {
         Behavior on opacity { NumberAnimation { duration: 250 } }
 
         onVisibleChanged: {
+            view.updateOverlayUiVisible();
             if (visible) {
                 menuController.close();
                 view.grabInput(goToHomeButton);
@@ -306,6 +331,7 @@ Item {
             id: networkIndicatorTimer
             running: Chiaki.session?.averagePacketLoss > (Chiaki.settings.wifiDroppedNotif * 0.01)
             interval: 400
+            onRunningChanged: view.updateOverlayUiVisible()
         }
     }
 

@@ -52,6 +52,20 @@ typedef struct chiaki_bitstream_slice_t
 CHIAKI_EXPORT void chiaki_bitstream_init(ChiakiBitstream *bitstream, ChiakiLog *log, ChiakiCodec codec);
 CHIAKI_EXPORT bool chiaki_bitstream_header(ChiakiBitstream *bitstream, uint8_t *data, unsigned size);
 CHIAKI_EXPORT bool chiaki_bitstream_slice(ChiakiBitstream *bitstream, uint8_t *data, unsigned size, ChiakiBitstreamSlice *slice);
+
+/**
+ * Peek at the slice type of a frame from its first bytes (e.g. only the
+ * first frame unit, before FEC has run).
+ *
+ * Acceptance mirrors chiaki_bitstream_slice(): true is returned only for
+ * frames whose slice header chiaki_bitstream_slice() would accept, so a
+ * caller may rely on the reported type the same way it relies on a full
+ * parse. Any doubt (truncated data, unexpected NAL type, unparseable
+ * reference list) returns false and the caller must process the frame
+ * normally. Unlike chiaki_bitstream_slice(), this never logs and never
+ * reads past the given buffer, however malformed it is.
+ */
+CHIAKI_EXPORT bool chiaki_bitstream_slice_type_peek(ChiakiBitstream *bitstream, uint8_t *data, unsigned size, ChiakiBitstreamSliceType *slice_type);
 CHIAKI_EXPORT bool chiaki_bitstream_slice_set_reference_frame(ChiakiBitstream *bitstream, uint8_t *data, unsigned size, unsigned reference_frame);
 
 #ifdef __cplusplus

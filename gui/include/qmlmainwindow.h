@@ -152,6 +152,7 @@ public:
     Q_INVOKABLE void releaseInput();
     Q_INVOKABLE void requestOverlayUpdate();
     Q_INVOKABLE void setOverlayInteractionActive(bool active);
+    Q_INVOKABLE void setOverlayUiVisible(bool visible);
     Q_INVOKABLE void setStatsOverlayActive(bool active);
     Q_INVOKABLE void noteLoadingTransitionComplete();
     Q_INVOKABLE void presentStartupWarmupFrame(unsigned width, unsigned height, bool hdr);
@@ -170,6 +171,11 @@ public slots:
     void presentFrame(ChiakiFfmpegFrame frame, int32_t frames_lost, qint64 decoder_delivery_us = 0);
 
     AVBufferRef *vulkanHwDeviceCtx();
+    // Vulkan device context on the libplacebo device for importing
+    // D3D11/CUDA frames via av_hwframe_map. Unlike vulkanHwDeviceCtx()
+    // it does not require a Vulkan video-decode queue, so it also works
+    // on GPUs (e.g. Maxwell) where decoding falls back to CUDA/D3D11VA.
+    AVBufferRef *vulkanImportHwDeviceCtx();
 
 signals:
     void hasVideoChanged();
@@ -195,6 +201,7 @@ private:
 
     bool makeOpenGLContextCurrent();
     void doneOpenGLContextCurrent();
+    AVBufferRef *createVulkanHwDeviceCtx(bool require_decode_queue);
 
     void init(Settings *settings, bool exit_app_on_stream_exit = false);
     pl_gpu placeboGpu() const;
@@ -320,6 +327,11 @@ private:
     QAtomicInteger<int> present_pacing_reset_pending = 0;
     QAtomicInteger<int> ui_priority_update_pending = 0;
     QAtomicInteger<int> overlay_interaction_active = 0;
+    // Set from QML when any stream-overlay UI is visible (menu, dialogs,
+    // loading/error view, cant-display message, network indicator), so
+    // render() only composites the fullscreen QML overlay then.
+    QAtomicInteger<int> overlay_ui_visible = 0;
+    qint64 overlay_last_needed_us = 0; // render thread only
     bool keep_video = false;
     RenderBackend render_backend = RenderBackend::Vulkan;
     int grab_input = 0;
@@ -338,6 +350,8 @@ private:
     QmlBackend *backend = {};
     StreamSession *session = {};
     AVBufferRef *vulkan_hw_dev_ctx = nullptr;
+    AVBufferRef *vulkan_import_hw_dev_ctx = nullptr;
+    QMutex vulkan_import_ctx_mutex;
     std::atomic<double> queue_depth_average{0.0};
     QAtomicInteger<int> queue_depth_cached = 0;
     double pending_frame_age = 0.0;

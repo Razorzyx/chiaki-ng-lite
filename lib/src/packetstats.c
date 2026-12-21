@@ -13,6 +13,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_packet_stats_init(ChiakiPacketStats *stats)
 	assert(err == CHIAKI_ERR_SUCCESS);
 	stats->gen_received = 0;
 	stats->gen_lost = 0;
+	stats->gen_lost_recovered = 0;
 	stats->seq_min = 0;
 	stats->seq_max = 0;
 	stats->seq_received = 0;
@@ -29,6 +30,7 @@ static void reset_stats(ChiakiPacketStats *stats)
 {
 	stats->gen_received = 0;
 	stats->gen_lost = 0;
+	stats->gen_lost_recovered = 0;
 	stats->seq_min = (ChiakiSeqNum16)(stats->seq_max + 1);
 	stats->seq_received = 0;
 }
@@ -42,9 +44,17 @@ CHIAKI_EXPORT void chiaki_packet_stats_reset(ChiakiPacketStats *stats)
 
 CHIAKI_EXPORT void chiaki_packet_stats_push_generation(ChiakiPacketStats *stats, uint64_t received, uint64_t lost)
 {
+	chiaki_packet_stats_push_generation_fec(stats, received, lost, 0);
+}
+
+CHIAKI_EXPORT void chiaki_packet_stats_push_generation_fec(ChiakiPacketStats *stats, uint64_t received, uint64_t lost, uint64_t lost_recovered)
+{
+	if(lost_recovered > lost)
+		lost_recovered = lost;
 	chiaki_mutex_lock(&stats->mutex);
 	stats->gen_received += received;
 	stats->gen_lost += lost;
+	stats->gen_lost_recovered += lost_recovered;
 	chiaki_mutex_unlock(&stats->mutex);
 }
 
@@ -70,11 +80,18 @@ CHIAKI_EXPORT void chiaki_packet_stats_push_seq(ChiakiPacketStats *stats, Chiaki
 
 CHIAKI_EXPORT void chiaki_packet_stats_get(ChiakiPacketStats *stats, bool reset, uint64_t *received, uint64_t *lost)
 {
+	chiaki_packet_stats_get_ex(stats, reset, received, lost, NULL);
+}
+
+CHIAKI_EXPORT void chiaki_packet_stats_get_ex(ChiakiPacketStats *stats, bool reset, uint64_t *received, uint64_t *lost, uint64_t *lost_recovered)
+{
 	chiaki_mutex_lock(&stats->mutex);
 
 	// gen
 	*received = stats->gen_received;
 	*lost = stats->gen_lost;
+	if(lost_recovered)
+		*lost_recovered = stats->gen_lost_recovered;
 
 	//CHIAKI_LOGD(NULL, "gen received: %llu, lost: %llu",
 	//		(unsigned long long)stats->gen_received,

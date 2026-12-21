@@ -34,6 +34,20 @@
 #define SENKUSHA_PING_COUNT_DEFAULT 10
 #define EXPECT_PONG_TIMEOUT_MS 1000
 
+// MTU probing: the per-probe timeout derives from the maximum observed RTT
+// (not the average, which Wi-Fi jitter makes optimistic) with a 50ms floor,
+// and each size gets 5 attempts, so a single jitter spike cannot shrink the
+// negotiated MTU. On LAN-like paths (max RTT up to 20ms) the search does not
+// go below 1200 bytes: LAN MTUs are far above that, and a result under it
+// would only mean probes were lost, not that the path is that narrow.
+#define SENKUSHA_MTU_TIMEOUT_MIN_MS 50
+#define SENKUSHA_MTU_TIMEOUT_MAX_MS 500
+#define SENKUSHA_MTU_RETRIES 5
+#define SENKUSHA_MTU_MIN 576
+#define SENKUSHA_MTU_MIN_LAN 1200
+#define SENKUSHA_MTU_MAX 1454
+#define SENKUSHA_LAN_RTT_MAX_US 20000
+
 // Assuming IPv4, sizeof(ip header) + sizeof(udp header)
 #define MTU_UDP_PACKET_ADD 0x1c
 
@@ -54,7 +68,7 @@ typedef enum {
 	STATE_EXPECT_CLIENT_MTU_COMMAND
 } SenkushaState;
 
-static ChiakiErrorCode senkusha_run_rtt_test(ChiakiSenkusha *senkusha, uint16_t ping_test_index, uint16_t ping_count, uint64_t *rtt_us);
+static ChiakiErrorCode senkusha_run_rtt_test(ChiakiSenkusha *senkusha, uint16_t ping_test_index, uint16_t ping_count, uint64_t *rtt_us, uint64_t *rtt_max_us);
 static ChiakiErrorCode senkusha_run_mtu_in_test(ChiakiSenkusha *senkusha, uint32_t min, uint32_t max, uint32_t retries, uint64_t timeout_ms, uint32_t *mtu);
 static ChiakiErrorCode senkusha_run_mtu_out_test(ChiakiSenkusha *senkusha, uint32_t mtu_in, uint32_t min, uint32_t max, uint32_t retries, uint64_t timeout_ms, uint32_t *mtu);
 static void senkusha_takion_cb(ChiakiTakionEvent *event, void *user);
@@ -159,6 +173,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_senkusha_run(ChiakiSenkusha *senkusha, uint
 
 	takion_info.cb = senkusha_takion_cb;
 	takion_info.cb_user = senkusha;
+	takion_info.rtt_us = 0; // RTT is what senkusha itself measures; keep the default RTO here
 
 	senkusha->state = STATE_TAKION_CONNECT;
 	senkusha->state_finished = false;
@@ -249,27 +264,35 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_senkusha_run(ChiakiSenkusha *senkusha, uint
 
 	CHIAKI_LOGI(session->log, "Senkusha successfully received bang");
 
-	err = senkusha_run_rtt_test(senkusha, 0, SENKUSHA_PING_COUNT_DEFAULT, rtt_us);
+	uint64_t rtt_max_us = 0;
+	err = senkusha_run_rtt_test(senkusha, 0, SENKUSHA_PING_COUNT_DEFAULT, rtt_us, &rtt_max_us);
 	if(err != CHIAKI_ERR_SUCCESS)
 	{
 		CHIAKI_LOGE(senkusha->log, "Senkusha Ping Test failed");
 		goto disconnect;
 	}
 
-	uint64_t mtu_timeout_ms = (*rtt_us * 5) / 1000;
-	if(mtu_timeout_ms < 5)
-		mtu_timeout_ms = 5;
-	if(mtu_timeout_ms > 500)
-		mtu_timeout_ms = 500;
+	// Timeout from the worst observed RTT: jitter spikes are exactly what
+	// makes MTU probes time out spuriously.
+	uint64_t mtu_timeout_ms = (rtt_max_us * 5) / 1000;
+	if(mtu_timeout_ms < SENKUSHA_MTU_TIMEOUT_MIN_MS)
+		mtu_timeout_ms = SENKUSHA_MTU_TIMEOUT_MIN_MS;
+	if(mtu_timeout_ms > SENKUSHA_MTU_TIMEOUT_MAX_MS)
+		mtu_timeout_ms = SENKUSHA_MTU_TIMEOUT_MAX_MS;
 
-	err = senkusha_run_mtu_in_test(senkusha, 576, 1454, 3, mtu_timeout_ms, mtu_in);
+	uint32_t mtu_min = rtt_max_us <= SENKUSHA_LAN_RTT_MAX_US ? SENKUSHA_MTU_MIN_LAN : SENKUSHA_MTU_MIN;
+	CHIAKI_LOGI(senkusha->log, "Senkusha MTU tests: timeout %llu ms, retries %u, MTU range %u-%u",
+		(unsigned long long)mtu_timeout_ms, (unsigned int)SENKUSHA_MTU_RETRIES,
+		(unsigned int)mtu_min, (unsigned int)SENKUSHA_MTU_MAX);
+
+	err = senkusha_run_mtu_in_test(senkusha, mtu_min, SENKUSHA_MTU_MAX, SENKUSHA_MTU_RETRIES, mtu_timeout_ms, mtu_in);
 	if(err != CHIAKI_ERR_SUCCESS)
 	{
 		CHIAKI_LOGE(senkusha->log, "Senkusha MTU in test failed");
 		goto disconnect;
 	}
 
-	err = senkusha_run_mtu_out_test(senkusha, *mtu_in, 576, 1454, 3, mtu_timeout_ms, mtu_out);
+	err = senkusha_run_mtu_out_test(senkusha, *mtu_in, mtu_min, SENKUSHA_MTU_MAX, SENKUSHA_MTU_RETRIES, mtu_timeout_ms, mtu_out);
 	if(err != CHIAKI_ERR_SUCCESS)
 	{
 		CHIAKI_LOGE(senkusha->log, "Senkusha MTU out test failed");
@@ -289,7 +312,7 @@ quit:
 	return err;
 }
 
-static ChiakiErrorCode senkusha_run_rtt_test(ChiakiSenkusha *senkusha, uint16_t ping_test_index, uint16_t ping_count, uint64_t *rtt_us)
+static ChiakiErrorCode senkusha_run_rtt_test(ChiakiSenkusha *senkusha, uint16_t ping_test_index, uint16_t ping_count, uint64_t *rtt_us, uint64_t *rtt_max_us)
 {
 	CHIAKI_LOGI(senkusha->log, "Senkusha Ping Test with count %u starting", (unsigned int)ping_count);
 
@@ -303,6 +326,7 @@ static ChiakiErrorCode senkusha_run_rtt_test(ChiakiSenkusha *senkusha, uint16_t 
 	CHIAKI_LOGI(senkusha->log, "Senkusha enabled echo");
 
 	uint64_t rtt_us_acc = 0;
+	uint64_t rtt_us_max = 0;
 	uint64_t pings_successful = 0;
 	for(uint16_t ping_index=0; ping_index<ping_count; ping_index++)
 	{
@@ -363,6 +387,8 @@ static ChiakiErrorCode senkusha_run_rtt_test(ChiakiSenkusha *senkusha, uint16_t 
 
 		uint64_t delta_us = senkusha->pong_time_us - time_start_us;
 		rtt_us_acc += delta_us;
+		if(delta_us > rtt_us_max)
+			rtt_us_max = delta_us;
 		pings_successful += 1;
 		CHIAKI_LOGI(senkusha->log, "Senkusha received Pong, RTT = %.3f ms", (float)delta_us * 0.001f);
 	}
@@ -383,7 +409,9 @@ static ChiakiErrorCode senkusha_run_rtt_test(ChiakiSenkusha *senkusha, uint16_t 
 	}
 
 	*rtt_us = rtt_us_acc / pings_successful;
-	CHIAKI_LOGI(senkusha->log, "Senkusha determined average RTT = %.3f ms", (float)(*rtt_us) * 0.001f);
+	if(rtt_max_us)
+		*rtt_max_us = rtt_us_max;
+	CHIAKI_LOGI(senkusha->log, "Senkusha determined average RTT = %.3f ms, max RTT = %.3f ms", (float)(*rtt_us) * 0.001f, (float)rtt_us_max * 0.001f);
 
 	return CHIAKI_ERR_SUCCESS;
 }

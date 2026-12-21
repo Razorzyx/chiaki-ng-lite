@@ -9,9 +9,41 @@
 #include <string.h>
 #include <assert.h>
 
-#define TAKION_DATA_RESEND_TIMEOUT_MS 200
-#define TAKION_DATA_RESEND_WAKEUP_TIMEOUT_MS (TAKION_DATA_RESEND_TIMEOUT_MS/2)
-#define TAKION_DATA_RESEND_TRIES_MAX 25
+// Resend timeout adapts to the measured RTT: clamp(4 x RTT, 30ms, 200ms).
+// On a LAN the old fixed 200ms left reliable packets waiting far longer
+// than a round trip; the 30ms floor still leaves room for Wi-Fi jitter,
+// and the 200ms ceiling preserves the previous behaviour on slow paths.
+#define TAKION_DATA_RESEND_RTO_MIN_MS 30
+#define TAKION_DATA_RESEND_RTO_MAX_MS 200
+#define TAKION_DATA_RESEND_RTO_DEFAULT_MS 200 // when no RTT is known
+// Give-up horizon: at least the previous 25 tries, and enough tries at a
+// short RTO to keep covering roughly the old 25 x 200ms = 5s window, so a
+// faster RTO does not make the buffer abandon packets during a stall.
+#define TAKION_DATA_RESEND_TRIES_MIN 25
+#define TAKION_DATA_RESEND_GIVEUP_MS 5000
+#define TAKION_DATA_RESEND_TRIES_CAP 250
+
+static uint64_t takion_send_buffer_rto_ms(uint64_t rtt_us)
+{
+	if(rtt_us == 0)
+		return TAKION_DATA_RESEND_RTO_DEFAULT_MS;
+	uint64_t rto_ms = (rtt_us * 4) / 1000;
+	if(rto_ms < TAKION_DATA_RESEND_RTO_MIN_MS)
+		rto_ms = TAKION_DATA_RESEND_RTO_MIN_MS;
+	if(rto_ms > TAKION_DATA_RESEND_RTO_MAX_MS)
+		rto_ms = TAKION_DATA_RESEND_RTO_MAX_MS;
+	return rto_ms;
+}
+
+static uint64_t takion_send_buffer_tries_max(uint64_t rto_ms)
+{
+	uint64_t tries = TAKION_DATA_RESEND_GIVEUP_MS / rto_ms;
+	if(tries < TAKION_DATA_RESEND_TRIES_MIN)
+		tries = TAKION_DATA_RESEND_TRIES_MIN;
+	if(tries > TAKION_DATA_RESEND_TRIES_CAP)
+		tries = TAKION_DATA_RESEND_TRIES_CAP;
+	return tries;
+}
 
 #endif
 
@@ -32,6 +64,12 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_send_buffer_init(ChiakiTakionSendBuf
 {
 	send_buffer->takion = takion;
 	send_buffer->log = takion ? takion->log : NULL;
+	send_buffer->rto_ms = takion_send_buffer_rto_ms(takion ? takion->rtt_us : 0);
+	send_buffer->tries_max = takion_send_buffer_tries_max(send_buffer->rto_ms);
+	CHIAKI_LOGI(send_buffer->log, "Takion Send Buffer RTO %llu ms (RTT %llu us), max %llu resends",
+		(unsigned long long)send_buffer->rto_ms,
+		(unsigned long long)(takion ? takion->rtt_us : 0),
+		(unsigned long long)send_buffer->tries_max);
 
 	send_buffer->packets = calloc(size, sizeof(ChiakiTakionSendBufferPacket));
 	if(!send_buffer->packets)
@@ -214,7 +252,7 @@ static void *takion_send_buffer_thread_func(void *user)
 	while(true)
 	{
 		if(send_buffer->packets_count) // if there are packets, wait with timeout
-			err = chiaki_cond_timedwait_pred(&send_buffer->cond, &send_buffer->mutex, TAKION_DATA_RESEND_WAKEUP_TIMEOUT_MS, takion_send_buffer_check_pred_packets, send_buffer);
+			err = chiaki_cond_timedwait_pred(&send_buffer->cond, &send_buffer->mutex, send_buffer->rto_ms / 2, takion_send_buffer_check_pred_packets, send_buffer);
 		else // if not, wait without timeout, but also wakeup if packets become available
 			err = chiaki_cond_wait_pred(&send_buffer->cond, &send_buffer->mutex, takion_send_buffer_check_pred_no_packets, send_buffer);
 
@@ -241,11 +279,11 @@ static void takion_send_buffer_resend(ChiakiTakionSendBuffer *send_buffer)
 	for(size_t i=0; i<send_buffer->packets_count; i++)
 	{
 		ChiakiTakionSendBufferPacket *packet = &send_buffer->packets[i];
-		if(now - packet->last_send_ms > TAKION_DATA_RESEND_TIMEOUT_MS)
+		if(now - packet->last_send_ms > send_buffer->rto_ms)
 		{
-			if(packet->tries >= TAKION_DATA_RESEND_TRIES_MAX)
+			if(packet->tries >= send_buffer->tries_max)
 			{
-				CHIAKI_LOGI(send_buffer->log, "Hit max retries of %d tries... giving up on packet with seqnum %#llx", TAKION_DATA_RESEND_TRIES_MAX, (unsigned long long)packet->seq_num);
+				CHIAKI_LOGI(send_buffer->log, "Hit max retries of %llu tries... giving up on packet with seqnum %#llx", (unsigned long long)send_buffer->tries_max, (unsigned long long)packet->seq_num);
 				ChiakiSeqNum32 ack_seq_nums[CHIAKI_TAKION_SEND_BUFFER_SIZE];
 				size_t ack_seq_nums_count;
 				chiaki_mutex_unlock(&send_buffer->mutex);

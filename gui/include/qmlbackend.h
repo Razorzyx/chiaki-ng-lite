@@ -172,6 +172,7 @@ public:
 
     void profileChanged();
     bool prepareFrameForPresentation(ChiakiFfmpegFrame &frame, bool use_opengl_renderer);
+    bool tryMapFrameToVulkan(ChiakiFfmpegFrame &frame);
     void prepareStartupPresentation(bool present_warmup);
     void applyStartupWindowSizing();
 
@@ -289,6 +290,16 @@ private:
     StreamSession *session = {};
     QThread *frame_thread = {};
     AVFrame *hw_transfer_scratch = nullptr; // frame thread only
+    // D3D11/CUDA -> Vulkan direct-map state (frame thread only, except
+    // hw_map_failed_formats which is guarded by hw_transfer_state_mutex)
+    AVFrame *hw_map_scratch = nullptr;
+    AVBufferRef *hw_map_frames_ctx = nullptr;
+    AVBufferRef *hw_map_device_ctx = nullptr;
+    int hw_map_src_format = -1;
+    int hw_map_sw_format = -1;
+    int hw_map_width = 0;
+    int hw_map_height = 0;
+    QSet<int> hw_map_failed_formats;
     QTimer *psn_reconnect_timer = {};
     QTimer *psn_auto_connect_timer = {};
     QTimer *wakeup_start_timer = {};

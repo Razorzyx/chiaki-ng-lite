@@ -95,6 +95,11 @@ jobs:
         env:
           LIBPLACEBO_VERSION: ${{ github.event.inputs.libplacebo_version }}
 
+      # Keep the prebuilt FFmpeg for now: scripts/build-ffmpeg-windows.sh
+      # covers h264/hevc + d3d11va/nvdec/vulkan hwaccels and now targets
+      # /ucrt64, but its Vulkan hwaccel build (shader toolchain) and the
+      # flatpak patch application are untested in this UCRT64 CI, and a
+      # broken FFmpeg step would take down the only Windows build path.
       - name: Setup ffmpeg
         run: |
           curl -LO https://github.com/streetpea/FFmpeg-Builds/releases/download/latest/ffmpeg-n9.0-latest-win64-gpl-shared-9.0.zip
@@ -117,7 +122,10 @@ jobs:
             ccache --zero-stats || true
             LAUNCHER="-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache"
           fi
-          cmake -S . -B build -G "Ninja" -DCMAKE_BUILD_TYPE=Release -DCHIAKI_ENABLE_CLI=OFF -DCHIAKI_ENABLE_TESTS=OFF -DCHIAKI_ENABLE_STEAMDECK_NATIVE=OFF $LAUNCHER
+          # -march=x86-64-v3 (AVX2/BMI2/FMA, Haswell+) via the initial
+          # C/CXX flags; never "native" so the artifact stays portable
+          # across the CI runner and target machines.
+          cmake -S . -B build -G "Ninja" -DCMAKE_BUILD_TYPE=Release -DCHIAKI_ENABLE_CLI=OFF -DCHIAKI_ENABLE_TESTS=OFF -DCHIAKI_ENABLE_STEAMDECK_NATIVE=OFF -DCMAKE_C_FLAGS="-march=x86-64-v3" -DCMAKE_CXX_FLAGS="-march=x86-64-v3" $LAUNCHER
 
       - name: Build chiaki-ng
         run: |

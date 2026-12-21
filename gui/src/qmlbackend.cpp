@@ -36,6 +36,8 @@
 extern "C" {
 #include <chiaki/time.h>
 #include <libavcodec/avcodec.h>
+#include <libavutil/buffer.h>
+#include <libavutil/hwcontext.h>
 #include <libavutil/pixdesc.h>
 #include <libavutil/pixfmt.h>
 }
@@ -451,6 +453,104 @@ QmlBackend::QmlBackend(Settings *settings, QmlMainWindow *window)
     refreshPsnToken();
 }
 
+bool QmlBackend::tryMapFrameToVulkan(ChiakiFfmpegFrame &frame)
+{
+    AVFrame *src = frame.frame;
+    if (!src || !src->hw_frames_ctx || !window)
+        return false;
+
+    const int src_format = src->format;
+    if (src_format != AV_PIX_FMT_D3D11 && src_format != AV_PIX_FMT_CUDA)
+        return false;
+
+    {
+        QMutexLocker locker(&hw_transfer_state_mutex);
+        if (hw_map_failed_formats.contains(src_format))
+            return false;
+    }
+
+    auto mark_failed = [this, src_format](const char *stage) {
+        bool should_log = false;
+        {
+            QMutexLocker locker(&hw_transfer_state_mutex);
+            if (!hw_map_failed_formats.contains(src_format)) {
+                hw_map_failed_formats.insert(src_format);
+                should_log = true;
+            }
+        }
+        if (should_log) {
+            const char *format_name = av_get_pix_fmt_name(static_cast<AVPixelFormat>(src_format));
+            qCInfo(chiakiGui) << "Direct Vulkan mapping unavailable for"
+                              << (format_name ? format_name : "unknown")
+                              << "frames (" << stage << "), using software transfer";
+        }
+        return false;
+    };
+
+    AVBufferRef *device_ctx = window->vulkanImportHwDeviceCtx();
+    if (!device_ctx)
+        return mark_failed("no Vulkan import device context");
+
+    const AVHWFramesContext *src_frames_ctx = reinterpret_cast<const AVHWFramesContext *>(src->hw_frames_ctx->data);
+    const int sw_format = src_frames_ctx->sw_format;
+    if (sw_format == AV_PIX_FMT_NONE || src->width <= 0 || src->height <= 0)
+        return mark_failed("invalid source frames context");
+
+    // Cache the destination frames context; recreating it per frame
+    // would add Vulkan object churn on the frame thread.
+    if (!hw_map_frames_ctx || hw_map_device_ctx != device_ctx ||
+        hw_map_src_format != src_format || hw_map_sw_format != sw_format ||
+        hw_map_width != src->width || hw_map_height != src->height) {
+        av_buffer_unref(&hw_map_frames_ctx);
+        hw_map_frames_ctx = av_hwframe_ctx_alloc(device_ctx);
+        if (!hw_map_frames_ctx)
+            return mark_failed("frames context allocation failed");
+        AVHWFramesContext *frames_ctx = reinterpret_cast<AVHWFramesContext *>(hw_map_frames_ctx->data);
+        frames_ctx->format = AV_PIX_FMT_VULKAN;
+        frames_ctx->sw_format = static_cast<AVPixelFormat>(sw_format);
+        frames_ctx->width = src->width;
+        frames_ctx->height = src->height;
+        AVVulkanFramesContext *vk_frames_ctx = reinterpret_cast<AVVulkanFramesContext *>(frames_ctx->hwctx);
+        vk_frames_ctx->usage = VK_IMAGE_USAGE_SAMPLED_BIT |
+            VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+            VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        if (av_hwframe_ctx_init(hw_map_frames_ctx) < 0) {
+            av_buffer_unref(&hw_map_frames_ctx);
+            return mark_failed("frames context init failed");
+        }
+        hw_map_device_ctx = device_ctx;
+        hw_map_src_format = src_format;
+        hw_map_sw_format = sw_format;
+        hw_map_width = src->width;
+        hw_map_height = src->height;
+    }
+
+    if (!hw_map_scratch) {
+        hw_map_scratch = av_frame_alloc();
+        if (!hw_map_scratch)
+            return mark_failed("scratch frame allocation failed");
+    }
+    av_frame_unref(hw_map_scratch);
+    hw_map_scratch->hw_frames_ctx = av_buffer_ref(hw_map_frames_ctx);
+    if (!hw_map_scratch->hw_frames_ctx)
+        return mark_failed("frames context reference failed");
+
+    // DIRECT requires a true zero-copy map; if the driver/FFmpeg pair
+    // cannot provide one this fails and the caller uses the explicit
+    // transfer path instead of a hidden copy inside the map.
+    if (av_hwframe_map(hw_map_scratch, src, AV_HWFRAME_MAP_READ | AV_HWFRAME_MAP_DIRECT) < 0) {
+        av_frame_unref(hw_map_scratch);
+        return mark_failed("av_hwframe_map failed");
+    }
+
+    // av_hwframe_map already copied the frame properties from src;
+    // copying props again here would overwrite the mapped Vulkan
+    // format with the source hardware format.
+    av_frame_unref(frame.frame);
+    av_frame_move_ref(frame.frame, hw_map_scratch);
+    return true;
+}
+
 bool QmlBackend::prepareFrameForPresentation(ChiakiFfmpegFrame &frame, bool use_opengl_renderer)
 {
     if (!frame.frame)
@@ -464,6 +564,17 @@ bool QmlBackend::prepareFrameForPresentation(ChiakiFfmpegFrame &frame, bool use_
 
     const bool direct_render = !disable_zero_copy && frame_can_use_direct_render(frame.frame, use_opengl_renderer);
     if (direct_render)
+        return frame_has_planes(frame.frame);
+
+    // D3D11/CUDA frames cannot be imported by libplacebo directly, so
+    // they used to take a GPU->CPU->GPU detour through
+    // av_hwframe_transfer_data below. Try mapping them to Vulkan frames
+    // on the libplacebo device instead (zero-copy when the driver and
+    // FFmpeg support the interop). Any failure falls through to the
+    // existing transfer path, so this never makes things worse than
+    // the previous behaviour. The OpenGL renderer cannot consume
+    // Vulkan frames, so mapping is Vulkan-renderer only.
+    if (!disable_zero_copy && !use_opengl_renderer && tryMapFrameToVulkan(frame))
         return frame_has_planes(frame.frame);
 
     const int format = frame.frame->format;
@@ -520,6 +631,8 @@ QmlBackend::~QmlBackend()
     frame_thread->quit();
     frame_thread->wait();
     av_frame_free(&hw_transfer_scratch);
+    av_frame_free(&hw_map_scratch);
+    av_buffer_unref(&hw_map_frames_ctx);
     frame_thread->parent()->deleteLater();
     psn_connection_thread.quit();
     psn_connection_thread.wait();
@@ -914,17 +1027,20 @@ void QmlBackend::checkPsnConnection(const ChiakiErrorCode &err)
         case CHIAKI_ERR_HOST_DOWN:
             setConnectState(PsnConnectState::ConnectFailedStart);
             teardownSession();
-            setDiscoveryEnabled(true);
+            discovery_manager.ResumeFromStream();
+            emit discoveryEnabledChanged();
             break;
         case CHIAKI_ERR_HOST_UNREACH:
             setConnectState(PsnConnectState::ConnectFailedConsoleUnreachable);
             teardownSession();
-            setDiscoveryEnabled(true);
+            discovery_manager.ResumeFromStream();
+            emit discoveryEnabledChanged();
             break;
         default:
             setConnectState(PsnConnectState::ConnectFailed);
             teardownSession();
-            setDiscoveryEnabled(true);
+            discovery_manager.ResumeFromStream();
+            emit discoveryEnabledChanged();
             break;
     }
 }
@@ -951,6 +1067,8 @@ void QmlBackend::startSession(bool emit_session_changed)
             window->requestOverlayUpdate();
         }
         teardownSession();
+        discovery_manager.ResumeFromStream();
+        emit discoveryEnabledChanged();
         emit sessionChanged(nullptr);
         emit error(tr("Stream failed"), tr("Failed to start Stream Session: %1").arg(e.what()));
         return;
@@ -983,6 +1101,7 @@ void QmlBackend::createSession(const StreamSessionConnectInfo &connect_info)
         QMutexLocker locker(&hw_transfer_state_mutex);
         logged_hw_transfer_formats.clear();
         logged_hw_transfer_failures.clear();
+        hw_map_failed_formats.clear();
     }
     QStringList availableDecoders = settings_qml->availableDecoders();
     if (!session_info.hw_decoder.isEmpty()
@@ -1120,6 +1239,13 @@ void QmlBackend::createSession(const StreamSessionConnectInfo &connect_info)
             qCInfo(chiakiGui) << "Falling back to software decoder";
     }
 
+    // Pre-create the Vulkan import device context on the GUI thread so
+    // the frame thread only reads the cached pointer when it tries to
+    // map CUDA/D3D11VA frames to Vulkan for direct rendering.
+    if (!use_opengl_renderer && window &&
+        (session_info.hw_decoder == "cuda" || session_info.hw_decoder == "d3d11va"))
+        window->vulkanImportHwDeviceCtx();
+
     try {
         session = new StreamSession(session_info, this);
     } catch (const Exception &e) {
@@ -1192,7 +1318,8 @@ void QmlBackend::createSession(const StreamSessionConnectInfo &connect_info)
         emit sessionChanged(session);
 
         sleep_inhibit->release();
-        setDiscoveryEnabled(true);
+        discovery_manager.ResumeFromStream();
+        emit discoveryEnabledChanged();
 #ifdef Q_OS_WINDOWS
         qCInfo(chiakiGui) << "Checking sleep state: ";
         if(windows_wake_sleep->getWakeState() == WindowsWakeState::Awake)
@@ -1226,8 +1353,13 @@ void QmlBackend::createSession(const StreamSessionConnectInfo &connect_info)
         if (session != session_for_connections)
             return;
 
+        // Pause discovery broadcasts only once the stream is actually
+        // connected; wakeup and connection setup keep discovery running.
         if (session_for_connections->IsConnected())
-            setDiscoveryEnabled(false);
+        {
+            discovery_manager.PauseForStream();
+            emit discoveryEnabledChanged();
+        }
     });
     chiaki_log_mutex.lock();
     chiaki_log_ctx = session->GetChiakiLog();
@@ -1250,7 +1382,7 @@ void QmlBackend::createSession(const StreamSessionConnectInfo &connect_info)
     }
     else
     {
-        setDiscoveryEnabled(false);
+        // No stream yet: discovery pauses on ConnectedChanged instead.
         emit showPsnView();
         if(session_info.auto_regist)
             setConnectState(PsnConnectState::RegisteringConsole);

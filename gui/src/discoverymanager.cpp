@@ -53,8 +53,52 @@ DiscoveryManager::~DiscoveryManager()
 	qDeleteAll(manual_services);
 }
 
+void DiscoveryManager::PauseForStream()
+{
+	if(paused_for_stream)
+		return;
+	paused_for_stream = true;
+	resume_after_pause = service_active || service_active_ipv6;
+	if(!resume_after_pause)
+		return;
+
+	// SetActive(false) clears the host list; keep it across the pause so
+	// the UI does not lose the known hosts while streaming.
+	QList<DiscoveryHost> hosts_before_pause = hosts;
+	pause_transition = true;
+	SetActive(false);
+	pause_transition = false;
+	hosts = hosts_before_pause;
+	emit HostsUpdated();
+	CHIAKI_LOGI(&log, "DiscoveryManager paused discovery broadcasts for active stream");
+}
+
+void DiscoveryManager::ResumeFromStream()
+{
+	if(!paused_for_stream)
+		return;
+	paused_for_stream = false;
+	if(!resume_after_pause)
+		return;
+	resume_after_pause = false;
+
+	pause_transition = true;
+	SetActive(true);
+	pause_transition = false;
+	CHIAKI_LOGI(&log, "DiscoveryManager resumed discovery broadcasts after stream");
+}
+
 void DiscoveryManager::SetActive(bool active)
 {
+	// An explicit SetActive during a stream pause (user toggle, profile
+	// change) only changes what happens after the stream: broadcasts stay
+	// paused while the stream is active.
+	if(paused_for_stream && !pause_transition)
+	{
+		resume_after_pause = active;
+		return;
+	}
+
 	if(service_active == active && service_active_ipv6 == active)
 		return;
 

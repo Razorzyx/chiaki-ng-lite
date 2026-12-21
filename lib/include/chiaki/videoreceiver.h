@@ -38,6 +38,12 @@ typedef struct chiaki_video_receiver_t
 	ChiakiMutex waiting_for_idr_mutex;
 	bool waiting_for_idr;
 	uint64_t idr_request_last_ms; // when the IDR being waited for was last requested
+	uint64_t idr_retry_interval_ms; // current IDR retry interval for this wait, backs off per retry
+	// Two-stage IDR: a first FEC failure only arms this window; the IDR
+	// request is escalated when a second FEC failure lands inside it or
+	// when reference-frame recovery fails. Guarded by waiting_for_idr_mutex.
+	uint64_t fec_failure_last_ms;
+	bool fec_failure_window_active;
 	uint64_t old_packet_log_last_ms;
 	unsigned int old_packet_log_suppressed;
 	uint64_t fec_waiting_log_last_ms;

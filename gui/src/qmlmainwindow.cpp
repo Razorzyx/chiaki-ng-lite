@@ -2680,8 +2680,10 @@ QmlMainWindow::~QmlMainWindow()
         deferred_swap_thread = nullptr;
     }
 
-    if (render_backend == RenderBackend::Vulkan)
+    if (render_backend == RenderBackend::Vulkan) {
         av_buffer_unref(&vulkan_hw_dev_ctx);
+        av_buffer_unref(&vulkan_import_hw_dev_ctx);
+    }
 
     const bool isOpenGlBackend = render_backend == RenderBackend::OpenGL;
     bool hasOpenGlContextCurrent = isOpenGlBackend && makeOpenGLContextCurrent();
@@ -2903,6 +2905,16 @@ void QmlMainWindow::setOverlayInteractionActive(bool active)
     const int previous = overlay_interaction_active.fetchAndStoreRelaxed(active ? 1 : 0);
     if (active) {
         armQuickNeedSync("overlay_interaction_active");
+        scheduleUpdate(true, UpdateRequestReason::Unknown);
+    } else if (previous != 0)
+        scheduleUpdate(true, UpdateRequestReason::Unknown);
+}
+
+void QmlMainWindow::setOverlayUiVisible(bool visible)
+{
+    const int previous = overlay_ui_visible.fetchAndStoreRelaxed(visible ? 1 : 0);
+    if (visible) {
+        armQuickNeedSync("overlay_ui_visible");
         scheduleUpdate(true, UpdateRequestReason::Unknown);
     } else if (previous != 0)
         scheduleUpdate(true, UpdateRequestReason::Unknown);
@@ -4888,6 +4900,28 @@ AVBufferRef *QmlMainWindow::vulkanHwDeviceCtx()
     if (vulkan_hw_dev_ctx || vk_decode_queue_index < 0)
         return vulkan_hw_dev_ctx;
 
+    vulkan_hw_dev_ctx = createVulkanHwDeviceCtx(true);
+    return vulkan_hw_dev_ctx;
+}
+
+AVBufferRef *QmlMainWindow::vulkanImportHwDeviceCtx()
+{
+    if (render_backend != RenderBackend::Vulkan)
+        return nullptr;
+
+    QMutexLocker locker(&vulkan_import_ctx_mutex);
+    if (!vulkan_import_hw_dev_ctx)
+        vulkan_import_hw_dev_ctx = createVulkanHwDeviceCtx(false);
+    return vulkan_import_hw_dev_ctx;
+}
+
+AVBufferRef *QmlMainWindow::createVulkanHwDeviceCtx(bool require_decode_queue)
+{
+    if (!placebo_vulkan)
+        return nullptr;
+    if (require_decode_queue && vk_decode_queue_index < 0)
+        return nullptr;
+
     // Check if we're on a broken Mesa version in a Van Gogh GPU, if so, fail early.
     // 0x163F is AMD Custom GPU 0405 (AMD Aerith (Steam Deck LCD) or Aerith Plus (Xbox ROG Ally) )
     // 0x1435 is AMD Custom GPU 0932 (AMD Sephiroth (Steam Deck OLED))
@@ -4895,13 +4929,15 @@ AVBufferRef *QmlMainWindow::vulkanHwDeviceCtx()
     // Sadly, SteamOS marks all of their Mesa builds as patch version .99, which makes it impossible to tell if we're on a
     // fixed 24.1 driver, so let's require a 24.2 driver or newer on Van Gogh devices just to be safe.
     bool is_van_gogh = amd_card && (vk_device_props.deviceID == 0x163F || vk_device_props.deviceID == 0x1435);
-    if (is_van_gogh && vk_device_driver_props.driverID == VK_DRIVER_ID_MESA_RADV && vk_device_props.driverVersion < VK_MAKE_VERSION(24, 2, 0)){
+    if (require_decode_queue && is_van_gogh && vk_device_driver_props.driverID == VK_DRIVER_ID_MESA_RADV && vk_device_props.driverVersion < VK_MAKE_VERSION(24, 2, 0)){
         qCWarning(chiakiGui) << "Refusing to create Vulkan decode context due to us running on a Van Gogh GPU with a broken radv version ";
         return nullptr;
     }
 
-    vulkan_hw_dev_ctx = av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_VULKAN);
-    AVHWDeviceContext *hwctx = reinterpret_cast<AVHWDeviceContext*>(vulkan_hw_dev_ctx->data);
+    AVBufferRef *dev_ctx = av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_VULKAN);
+    if (!dev_ctx)
+        return nullptr;
+    AVHWDeviceContext *hwctx = reinterpret_cast<AVHWDeviceContext*>(dev_ctx->data);
     hwctx->user_opaque = const_cast<void*>(reinterpret_cast<const void*>(placebo_vulkan));
     AVVulkanDeviceContext *vkctx = reinterpret_cast<AVVulkanDeviceContext*>(hwctx->hwctx);
     vkctx->get_proc_addr = placebo_vulkan->get_proc_addr;
@@ -4953,7 +4989,7 @@ AVBufferRef *QmlMainWindow::vulkanHwDeviceCtx()
     vkctx->queue_family_comp_index = placebo_vulkan->queue_compute.index;
     vkctx->nb_comp_queues = placebo_vulkan->queue_compute.count;
     vkctx->queue_family_decode_index = vk_decode_queue_index;
-    vkctx->nb_decode_queues = 1;
+    vkctx->nb_decode_queues = vk_decode_queue_index >= 0 ? 1 : 0;
 #endif
 
     vkctx->lock_queue = [](struct AVHWDeviceContext *dev_ctx, uint32_t queue_family, uint32_t index) {
@@ -4964,12 +5000,13 @@ AVBufferRef *QmlMainWindow::vulkanHwDeviceCtx()
         auto vk = reinterpret_cast<pl_vulkan>(dev_ctx->user_opaque);
         vk->unlock_queue(vk, queue_family, index);
     };
-    if (av_hwdevice_ctx_init(vulkan_hw_dev_ctx) < 0) {
-        qCWarning(chiakiGui) << "Failed to create Vulkan decode context";
-        av_buffer_unref(&vulkan_hw_dev_ctx);
+    if (av_hwdevice_ctx_init(dev_ctx) < 0) {
+        qCWarning(chiakiGui) << "Failed to create Vulkan" << (require_decode_queue ? "decode" : "import") << "context";
+        av_buffer_unref(&dev_ctx);
+        return nullptr;
     }
 
-    return vulkan_hw_dev_ctx;
+    return dev_ctx;
 }
 
 bool QmlMainWindow::makeOpenGLContextCurrent()
@@ -5117,7 +5154,7 @@ void QmlMainWindow::init(Settings *settings, bool exit_app_on_stream_exit)
         render_backend = RenderBackend::OpenGL;
         setSurfaceType(QWindow::OpenGLSurface);
         if (!initOpenGLBackend())
-            qFatal("Failed initializing OpenGL backend");
+            qFatal("Failed initializing OpenGL backend (Vulkan also failed)");
     };
 
     struct pl_log_params log_params = {
@@ -5126,6 +5163,8 @@ void QmlMainWindow::init(Settings *settings, bool exit_app_on_stream_exit)
     };
     placebo_log = pl_log_create(PL_API_VER, &log_params);
 
+    bool opengl_failed_fallback_tried = false;
+init_renderer_backend:
     if (render_backend == RenderBackend::Vulkan) {
         if (qEnvironmentVariableIsSet("CHIAKI_FORCE_VULKAN_FALLBACK")) {
             QString reason = qEnvironmentVariable("CHIAKI_FORCE_VULKAN_FALLBACK_REASON");
@@ -5268,8 +5307,19 @@ void QmlMainWindow::init(Settings *settings, bool exit_app_on_stream_exit)
 vulkan_setup_done:
         ;
     } else {
-        if (!initOpenGLBackend())
+        if (!initOpenGLBackend()) {
+            if (!opengl_failed_fallback_tried) {
+                // OpenGL context creation can fail on some driver/Qt
+                // combinations (observed: Qt 6.12 on Maxwell). Vulkan is
+                // the primary backend; retry with it instead of aborting.
+                opengl_failed_fallback_tried = true;
+                qCWarning(chiakiGui) << "OpenGL backend initialization failed, falling back to Vulkan";
+                render_backend = RenderBackend::Vulkan;
+                setSurfaceType(QWindow::VulkanSurface);
+                goto init_renderer_backend;
+            }
             qFatal("Failed initializing OpenGL backend");
+        }
     }
 
     if (render_backend == RenderBackend::Vulkan) {
@@ -5935,15 +5985,27 @@ void QmlMainWindow::processDeferredSwapTask(qint64 submit_begin_us,
 
     if (present_submit_interval_us > 0) {
         const bool backpressure_active = queue_depth_at_submit >= qMax(2, depth_limit - 1) || pending_frame_waiting;
-        const double pace_multiplier = pending_overflow_waiting
-            ? 0.80
-            : (backpressure_active ? 0.90 : 1.0);
-        const double paced_interval_s = static_cast<double>(present_submit_interval_us) / 1000000.0 * pace_multiplier;
-        const qint64 pace_begin_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
-        throttleFramePresentation(paced_interval_s);
-        const qint64 pace_end_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
-        if (pace_end_us >= pace_begin_us)
-            logLatencyStats("submit_pacing_wait", pace_end_us - pace_begin_us);
+        // Same no-backlog pacing skip as the inline submit path: a
+        // just-decoded frame with nothing queued behind it is
+        // presented immediately. Never skip while the frame mixer is
+        // effectively active, since it relies on paced queue timing.
+        const bool mixer_active = stream_session_active.loadAcquire() != 0 && effectiveFrameMixerEnabled();
+        const bool pacing_backlog = queue_depth_at_submit >= 2 ||
+            pending_frame_waiting ||
+            pending_overflow_waiting;
+        if (!mixer_active && !pacing_backlog) {
+            throttleFramePresentation(0.0);
+        } else {
+            const double pace_multiplier = pending_overflow_waiting
+                ? 0.80
+                : (backpressure_active ? 0.90 : 1.0);
+            const double paced_interval_s = static_cast<double>(present_submit_interval_us) / 1000000.0 * pace_multiplier;
+            const qint64 pace_begin_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
+            throttleFramePresentation(paced_interval_s);
+            const qint64 pace_end_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
+            if (pace_end_us >= pace_begin_us)
+                logLatencyStats("submit_pacing_wait", pace_end_us - pace_begin_us);
+        }
     }
 
     const qint64 submit_call_begin_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
@@ -6215,25 +6277,43 @@ void QmlMainWindow::createSwapchain()
     surface_create_failure_first_us = 0;
 
     const int swapchain_depth = 1;
+    // Present-mode preference order. With VSync on, MAILBOX gives the same
+    // no-tearing guarantee as FIFO but lets a newer frame replace a queued
+    // one instead of blocking, so it is tried first. With VSync off the
+    // user explicitly asked for IMMEDIATE (tearing allowed), so IMMEDIATE
+    // stays first and MAILBOX only precedes the FIFO fallback. When a mode
+    // is unsupported pl_vulkan_create_swapchain fails and the next mode in
+    // the list is tried, preserving the previous behaviour on drivers
+    // without MAILBOX support. MAILBOX still presents on refresh, so it
+    // counts as vsync-paced for the pacing code below.
+    const bool vsync_setting = settings->GetVSyncEnabled();
+    const VkPresentModeKHR present_mode_order[] = {
+        vsync_setting ? VK_PRESENT_MODE_MAILBOX_KHR : VK_PRESENT_MODE_IMMEDIATE_KHR,
+        vsync_setting ? VK_PRESENT_MODE_FIFO_KHR : VK_PRESENT_MODE_MAILBOX_KHR,
+        VK_PRESENT_MODE_FIFO_KHR,
+    };
     struct pl_vulkan_swapchain_params swapchain_params = {
         .surface = surface,
-        // Prefer MAILBOX for vsync (lower) latency when supported).
-        .present_mode = settings->GetVSyncEnabled() ? VK_PRESENT_MODE_FIFO_KHR
-                                                    : VK_PRESENT_MODE_IMMEDIATE_KHR,
+        .present_mode = present_mode_order[0],
         .swapchain_depth = swapchain_depth,
     };
-    placebo_swapchain = pl_vulkan_create_swapchain(placebo_vulkan, &swapchain_params);
-    present_vsync_enabled = swapchain_params.present_mode != VK_PRESENT_MODE_IMMEDIATE_KHR;
-    if (!placebo_swapchain && !settings->GetVSyncEnabled()) {
-        qCWarning(chiakiGui) << "Immediate present mode unsupported, falling back to FIFO VSync";
-        swapchain_params.present_mode = VK_PRESENT_MODE_FIFO_KHR;
-        swapchain_params.swapchain_depth = 1;
+    VkPresentModeKHR previous_mode = VK_PRESENT_MODE_MAX_ENUM_KHR;
+    for (VkPresentModeKHR mode : present_mode_order) {
+        if (mode == previous_mode)
+            continue;
+        previous_mode = mode;
+        swapchain_params.present_mode = mode;
+        swapchain_params.swapchain_depth = swapchain_depth;
         placebo_swapchain = pl_vulkan_create_swapchain(placebo_vulkan, &swapchain_params);
-        present_vsync_enabled = true;
+        if (placebo_swapchain)
+            break;
+        qCWarning(chiakiGui) << "Present mode" << static_cast<int>(mode)
+                             << "unsupported, trying next present mode";
     }
+    present_vsync_enabled = swapchain_params.present_mode != VK_PRESENT_MODE_IMMEDIATE_KHR;
     qCInfo(chiakiGui).nospace()
-        << "[present] swapchain_create vsync_setting=" << (settings->GetVSyncEnabled() ? 1 : 0)
-        << " requested_mode=" << (settings->GetVSyncEnabled() ? "FIFO" : "IMMEDIATE")
+        << "[present] swapchain_create vsync_setting=" << (vsync_setting ? 1 : 0)
+        << " requested_mode=" << (vsync_setting ? "MAILBOX" : "IMMEDIATE")
         << " selected_mode="
         << (swapchain_params.present_mode == VK_PRESENT_MODE_FIFO_KHR ? "FIFO"
             : swapchain_params.present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR ? "IMMEDIATE"
@@ -7320,11 +7400,30 @@ void QmlMainWindow::render()
             deferred_present_in_flight.loadAcquire() == 0;
         if (!use_deferred_swap) {
             if (present) {
-                const double pace_multiplier = pending_overflow_waiting
-                    ? 0.80
-                    : (present_backpressure_active.loadAcquire() != 0 ? 0.90 : 1.0);
-                const double paced_interval_s = present_submit_interval_s * pace_multiplier;
-                throttleFramePresentation(paced_interval_s);
+                // Skip the pacing wait when the frame being presented
+                // was just decoded and nothing is queued behind it:
+                // waiting for the next pacing tick would only add
+                // latency. Backlog means at least two frames are still
+                // queued, a pending/overflow frame is waiting, or
+                // backpressure is active. The frame mixer ("30 fps
+                // fluidos") owns presentation timing via the queue, so
+                // pacing is never skipped while it is effectively
+                // active (timer_owned_playback captures this render's
+                // mixer state). throttle(0) resets the pacing target
+                // so pacing restarts cleanly when backlog appears.
+                const bool pacing_backlog = queue_depth_now >= 2 ||
+                    hasPendingFrame() ||
+                    pending_overflow_waiting ||
+                    present_backpressure_active.loadAcquire() != 0;
+                if (!timer_owned_playback && !pacing_backlog) {
+                    throttleFramePresentation(0.0);
+                } else {
+                    const double pace_multiplier = pending_overflow_waiting
+                        ? 0.80
+                        : (present_backpressure_active.loadAcquire() != 0 ? 0.90 : 1.0);
+                    const double paced_interval_s = present_submit_interval_s * pace_multiplier;
+                    throttleFramePresentation(paced_interval_s);
+                }
             }
             else
                 throttleFramePresentation(0.0);
@@ -7578,8 +7677,39 @@ void QmlMainWindow::render()
         .parts = &overlay_part,
         .num_parts = 1,
     };
-    target_frame.overlays = &overlay;
-    target_frame.num_overlays = 1;
+    // Only composite the fullscreen QML overlay when UI is actually
+    // visible. During plain streaming (no menu/dialogs/stats/loading)
+    // the overlay texture is fully transparent, so attaching it every
+    // frame is a wasted fullscreen blend. The overlay stays attached
+    // when: no stream is active (QML is the whole UI), there is no
+    // video frame to show (overlay-only render keeps its old
+    // behaviour), QML reports visible stream UI, input is grabbed by
+    // a menu/dialog (grab_input), the stats overlay is
+    // on, the loading transition has not completed, no video has been
+    // shown yet, the Quick scene is dirty/animating, or the swapchain
+    // was just recreated. A 500 ms grace period after the last
+    // UI-visible frame covers QML fade-out animations (250-400 ms
+    // Behaviors) so menus/loading screens do not vanish mid-fade.
+    const qint64 overlay_now_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
+    const bool overlay_ui_needed = !stream_active ||
+        frame_mix.num_frames == 0 ||
+        overlay_ui_visible.loadAcquire() != 0 ||
+        overlay_interaction_active.loadAcquire() != 0 ||
+        grab_input > 0 ||
+        stats_overlay_visible ||
+        loading_transition_complete.loadAcquire() == 0 ||
+        !has_video ||
+        quick_need_render.loadRelaxed() != 0 ||
+        quick_need_sync.loadRelaxed() != 0 ||
+        swapchain_recreated;
+    if (overlay_ui_needed)
+        overlay_last_needed_us = overlay_now_us;
+    const bool attach_overlay = quick_tex && (overlay_ui_needed ||
+        (overlay_last_needed_us > 0 && overlay_now_us - overlay_last_needed_us <= 500000));
+    if (attach_overlay) {
+        target_frame.overlays = &overlay;
+        target_frame.num_overlays = 1;
+    }
     if(target_prim)
     {
         target_frame.color.primaries = static_cast<pl_color_primaries>(target_prim);

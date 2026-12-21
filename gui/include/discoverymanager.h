@@ -51,6 +51,11 @@ class DiscoveryManager : public QObject
 		ChiakiDiscoveryService service_ipv6;
 		bool service_active;
 		bool service_active_ipv6;
+		// Stream pause state: broadcasts stop while a stream session is
+		// connected and resume afterwards only if discovery was on before.
+		bool paused_for_stream = false;
+		bool resume_after_pause = false;
+		bool pause_transition = false; // true while Pause/Resume drives SetActive
 		QList<DiscoveryHost> hosts;
 		Settings *settings = {};
 		QHash<QString, ManualService*> manual_services;
@@ -64,6 +69,15 @@ class DiscoveryManager : public QObject
 		~DiscoveryManager();
 
 		void SetActive(bool active);
+		// Pause discovery broadcasts while a stream session is active and
+		// resume them when it ends. Unlike SetActive(false/true), pausing
+		// preserves the known host list and restores discovery only if it
+		// was enabled before the pause, so a user-disabled discovery stays
+		// disabled. Wakeup keeps working while paused: SendWakeup falls
+		// back to a temporary discovery socket.
+		void PauseForStream();
+		void ResumeFromStream();
+		bool IsPausedForStream() const { return paused_for_stream; }
 		void SetSettings(Settings *settings);
 
 		void SendWakeup(const QString &host, const QByteArray &regist_key, bool ps5);

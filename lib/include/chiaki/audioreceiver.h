@@ -45,6 +45,22 @@ typedef struct chiaki_audio_receiver_t
 		size_t buf_size;
 	} jitter_buffer[8];
 	size_t jitter_buffer_count;
+	// Adaptive jitter buffer + PLC timer state (guarded by mutex,
+	// except plc_thread_running which is also read by the PLC thread
+	// under the mutex before sleeping)
+	uint8_t jitter_target; // prefill/lookahead target, adapts 3..6
+	uint8_t plc_streak; // consecutive PLC frames delivered
+	uint32_t good_streak; // consecutive on-time deliveries
+	uint64_t frame_duration_us;
+	uint64_t last_arrival_us;
+	uint64_t last_delivery_us;
+	ChiakiThread plc_thread;
+	bool plc_thread_running;
+	bool plc_thread_started;
+	// Serializes sink frame_cb calls between the packet thread and
+	// the PLC timer thread (the Opus decoder behind the sink is not
+	// safe for concurrent decode calls).
+	ChiakiMutex delivery_mutex;
 } ChiakiAudioReceiver;
 
 CHIAKI_EXPORT ChiakiErrorCode chiaki_audio_receiver_init(ChiakiAudioReceiver *audio_receiver, struct chiaki_session_t *session, ChiakiPacketStats *packet_stats);
