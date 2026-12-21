@@ -511,7 +511,7 @@ bool QmlBackend::tryMapFrameToVulkan(ChiakiFfmpegFrame &frame)
         frames_ctx->width = src->width;
         frames_ctx->height = src->height;
         AVVulkanFramesContext *vk_frames_ctx = reinterpret_cast<AVVulkanFramesContext *>(frames_ctx->hwctx);
-        vk_frames_ctx->usage = static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_SAMPLED_BIT |
+        vk_frames_ctx->usage = static_cast<VkImageUsageFlagBits>(VK_IMAGE_USAGE_SAMPLED_BIT |
             VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
             VK_IMAGE_USAGE_TRANSFER_DST_BIT);
         if (av_hwframe_ctx_init(hw_map_frames_ctx) < 0) {
